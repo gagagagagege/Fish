@@ -35,6 +35,8 @@ namespace Fish {
 		vk::raii::Semaphore&          renderFinishedSemaphore(uint32_t i) { return m_renderFinishedSemaphores[i]; }
 		vk::Format                    imageFormat() const { return m_imageFormat; }
 		vk::Format                    GetDepthFormat() const { return m_depthFormat; }
+		vk::PresentModeKHR            GetPresentMode() const { return m_presentMode; }
+		vk::ColorSpaceKHR             GetColorSpace() const { return m_colorSpace; }
 		vk::Extent2D                  extent()      const { return m_extent; }
 		uint32_t                      imageCount()  const { return static_cast<uint32_t>(m_images.size()); }
 
@@ -54,6 +56,8 @@ namespace Fish {
 		std::vector<vk::Image> m_images;
 		vk::Format             m_imageFormat = vk::Format::eUndefined;
 		vk::Format             m_depthFormat = vk::Format::eUndefined;
+		vk::PresentModeKHR     m_presentMode = vk::PresentModeKHR::eFifo;
+		vk::ColorSpaceKHR      m_colorSpace = vk::ColorSpaceKHR::eSrgbNonlinear;
 		vk::Extent2D           m_extent{};
 
 		VulkanContext*  m_context = nullptr;

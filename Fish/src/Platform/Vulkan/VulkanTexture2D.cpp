@@ -8,10 +8,11 @@
 
 namespace Fish {
 	VulkanTexture2D::VulkanTexture2D(VulkanContext* context, CommandPool& transientPool,
-		VulkanRendererAPI* owner, const std::string& path)
+		VulkanRendererAPI* owner, const std::string& path,
+		bool generateMipmaps, uint32_t mipLevels)
 		: m_owner(owner)
 	{
-		m_texture = texture::loadFromFile(context, transientPool, path.c_str());
+		m_texture = texture::loadFromFile(context, transientPool, path.c_str(), generateMipmaps, mipLevels);
 	}
 
 	VulkanTexture2D::~VulkanTexture2D()

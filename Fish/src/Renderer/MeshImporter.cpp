@@ -2,6 +2,9 @@
 #include "MeshImporter.h"
 #include "Renderer.h"
 
+#include "Diagnostics/CoveragePoints.h"
+#include "Diagnostics/Profiler.h"
+
 #include <assimp/Importer.hpp>
 #include <assimp/postprocess.h>
 #include <assimp/scene.h>
@@ -68,6 +71,8 @@ namespace Fish {
 
 			const bool hasUv = mesh.mTextureCoords[0] != nullptr &&
 				mesh.mNumUVComponents[0] >= 2;
+			if (!hasUv)
+				Diagnostics::CoveragePoints::ImportMissingUv.Hit();
 
 			vertices.resize(mesh.mNumVertices);
 			for (uint32_t i = 0; i < mesh.mNumVertices; ++i) {
@@ -126,6 +131,7 @@ namespace Fish {
 
 					if (mesh.mNumBones > 0) {
 						FS_CORE_WARN("跳过蒙皮 mesh:{}", mesh.mName.C_Str());
+						Diagnostics::CoveragePoints::ImportSkinningSkipped.Hit();
 						continue;
 					}
 
@@ -167,6 +173,7 @@ namespace Fish {
 					if (SameMesh(m_Candidates[candidateIndex], vertices, indices)) {
 						const MeshId id = m_Candidates[candidateIndex].id;
 						m_BySource.emplace(sourceIndex, id);
+						Diagnostics::CoveragePoints::ImportMeshDedup.Hit();
 						return id;
 					}
 				}
@@ -198,6 +205,7 @@ namespace Fish {
 
 	SceneInstance ImportScene(const std::string& path, const Ref<Shader>& shader)
 	{
+		FS_PROFILE_SCOPE("ImportScene");
 		Assimp::Importer importer;
 
 		// 点和线没有绘制路径,在拆分时直接丢掉。
@@ -219,6 +227,11 @@ namespace Fish {
 			c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 		if (extension == ".gltf" || extension == ".glb")
 			flags |= aiProcess_FlipUVs;
+
+		if (extension == ".obj")
+			Diagnostics::CoveragePoints::ImportObj.Hit();
+		else if (extension == ".gltf" || extension == ".glb")
+			Diagnostics::CoveragePoints::ImportGltf.Hit();
 
 		const aiScene* scene = importer.ReadFile(path.c_str(), flags);
 		if (scene == nullptr || (scene->mFlags & AI_SCENE_FLAGS_INCOMPLETE) ||

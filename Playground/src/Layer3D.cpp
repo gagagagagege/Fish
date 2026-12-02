@@ -1,5 +1,7 @@
 #include "Layer3D.h"
 
+#include "Diagnostics/Profiler.h"
+
 #include <glm/gtc/matrix_transform.hpp>
 
 namespace {
@@ -45,6 +47,7 @@ Layer3D::Layer3D()
 
 void Layer3D::OnUpdate(Fish::Timestep ts)
 {
+	FS_PROFILE_SCOPE("Layer3D::OnUpdate");
 	m_CameraController.OnUpdate(ts);
 
 	Fish::Renderer::SetClearColor({ 0.08f, 0.09f, 0.12f, 1.0f });

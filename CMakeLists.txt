@@ -74,6 +74,25 @@ target_include_directories(glad PUBLIC
     Fish/vendor/GLAD/include
 )
 
+# ---- Tracy（CPU profiler）----
+# 只 vendor 了 Tracy 的 public/（客户端）。profiler / server 用独立的 Tracy 程序。
+option(FS_ENABLE_TRACY "Build Tracy CPU profiler client" ON)
+if(FS_ENABLE_TRACY AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/Fish/vendor/tracy/public/TracyClient.cpp")
+    add_library(TracyClient STATIC Fish/vendor/tracy/public/TracyClient.cpp)
+    target_include_directories(TracyClient SYSTEM PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/Fish/vendor/tracy/public)
+    target_compile_features(TracyClient PUBLIC cxx_std_11)
+    # ON_DEMAND：没有 Tracy 服务器连着时不记录；ONLY_LOCALHOST：不广播到局域网。
+    target_compile_definitions(TracyClient PUBLIC
+        TRACY_ENABLE
+        TRACY_ON_DEMAND
+        TRACY_ONLY_LOCALHOST)
+    if(WIN32)
+        target_compile_definitions(TracyClient PUBLIC WINVER=0x0A00 _WIN32_WINNT=0x0A00)
+        target_link_libraries(TracyClient PUBLIC ws2_32 dbghelp secur32)
+    endif()
+endif()
+
 # ---- Vulkan SDK ----
 # Fish/src/Platform/Vulkan 需要它。默认指向本机安装位置，
 # 别的机器上用 -DVulkan_ROOT=<路径> 覆盖。
@@ -84,6 +103,40 @@ find_package(Vulkan REQUIRED)
 
 # GLFW 的 vulkan.c 要 Vulkan 头文件
 target_include_directories(glfw PRIVATE ${Vulkan_INCLUDE_DIRS})
+
+# ---- 构建信息（诊断 / 测试记录用）----
+# 写在 configure 时,不是运行时读 git:运行时读依赖工作目录和 git 是否存在。
+find_package(Git QUIET)
+set(FS_GIT_COMMIT "unknown")
+set(FS_GIT_DIRTY 0)
+if(GIT_FOUND)
+    execute_process(
+        COMMAND ${GIT_EXECUTABLE} rev-parse --short=12 HEAD
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+        OUTPUT_VARIABLE FS_GIT_COMMIT
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET)
+    execute_process(
+        COMMAND ${GIT_EXECUTABLE} status --porcelain --untracked-files=no
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+        OUTPUT_VARIABLE FS_GIT_STATUS
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET)
+    if(NOT FS_GIT_STATUS STREQUAL "")
+        set(FS_GIT_DIRTY 1)
+    endif()
+endif()
+if(FS_GIT_COMMIT STREQUAL "")
+    set(FS_GIT_COMMIT "unknown")
+endif()
+set(FS_BUILD_COMPILER "${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}")
+string(TIMESTAMP FS_BUILD_TIMESTAMP "%Y-%m-%dT%H:%M:%SZ" UTC)
+
+file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/generated)
+configure_file(
+    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/FishBuildInfo.h.in
+    ${CMAKE_BINARY_DIR}/generated/FishBuildInfo.h
+    @ONLY)
 
 # =========================================================
 # 2. Fish 静态库项目
@@ -131,6 +184,8 @@ target_include_directories(Fish PUBLIC
 # PRIVATE：只有 Vulkan 后端用，不向 Playground 传播
 target_include_directories(Fish PRIVATE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/Fish/vendor/SPIRV-Reflect>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/Fish/vendor/renderdoc>
+    $<BUILD_INTERFACE:${CMAKE_BINARY_DIR}/generated>
 )
 
 target_compile_definitions(Fish PRIVATE GLFW_INCLUDE_NONE)
@@ -153,6 +208,9 @@ target_precompile_headers(Fish PRIVATE "Fish/src/fspch.h")
 
 # 链接。PUBLIC会让链接Fish的Playground也能找到它们。
 target_link_libraries(Fish PUBLIC spdlog::spdlog glfw glad imgui glm::glm)
+if(TARGET TracyClient)
+    target_link_libraries(Fish PUBLIC TracyClient)
+endif()
 # loader 的实现细节,不往应用层暴露 assimp 类型。
 target_link_libraries(Fish PRIVATE assimp)
 
@@ -191,3 +249,14 @@ target_link_libraries(Playground PRIVATE Fish)
 set_target_properties(Playground PROPERTIES
     VS_DEBUGGER_WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
 )
+
+# =========================================================
+# 4. Diagnostics 采集层自检（不是测试运行器）
+# =========================================================
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/Tests/DiagnosticsSmokeTest.cpp")
+    add_executable(DiagnosticsSmokeTest Tests/DiagnosticsSmokeTest.cpp)
+    target_link_libraries(DiagnosticsSmokeTest PRIVATE Fish)
+    set_target_properties(DiagnosticsSmokeTest PROPERTIES
+        VS_DEBUGGER_WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+endif()

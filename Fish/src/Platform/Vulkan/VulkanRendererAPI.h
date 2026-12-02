@@ -15,11 +15,14 @@
 #include "VulkanPipelineCache.h"
 #include "VulkanTexture.h"
 
+#include "Diagnostics/DiagnosticsTypes.h"
+
 #include <array>
 #include <cstdint>
 #include <deque>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace Fish {
@@ -37,6 +40,10 @@ namespace Fish {
 			const std::vector<glm::mat4>& cameraVPs,
 			const std::array<CameraId, k_RenderPassCount>& passCameras) override;
 		virtual void SubmitBatch(const DrawBatch& batch) override;
+
+		// 建 manifest、开 Session,并把设备/交换链信息填进去。
+		// 必须在 device / swapchain 建好之后调;场景规模在析构时补,由 Session 重写 manifest。
+		virtual void BeginDiagnosticsSession(const std::string& sceneName) override;
 
 		// 顶点/索引追加进大 buffer,返回 mesh 表下标。去重不在这里做 —— loader 先判。
 		MeshId CreateMesh(const MeshVertex* vertices, uint32_t vertexCount,
@@ -107,6 +114,8 @@ namespace Fish {
 		void UploadIndices(const uint32_t* indices, uint32_t count, uint32_t firstIndex);
 		void ReclaimBuffers();
 
+		Diagnostics::SceneSummary BuildSceneSummary() const;
+
 		// 帧首、等过当前帧槽的 fence 之后调 —— 那个等待才是"安全"的来源。
 		void     ReclaimTextures();
 		uint32_t TakeImageSlot();
@@ -157,6 +166,19 @@ namespace Fish {
 
 		// 已开始的帧数。只在等过当前帧槽的 fence 之后自增。
 		uint64_t m_FrameNumber = 0;
+
+		// 诊断用:帧起点、GPU 时间戳换算、最后一帧的场景规模。
+		uint64_t m_LastFrameStartNs = 0;
+		float    m_TimestampPeriodNs = 0.0f;
+		uint64_t m_LastInputItems = 0;
+		uint64_t m_LastCameraCount = 0;
+		Diagnostics::SceneSummary m_LastScene;
+		uint64_t m_CaptureAtFrame = 0;
+		bool     m_CaptureScheduled = false;
+		uint64_t m_ScreenshotAtFrame = 0;
+		bool     m_ScreenshotTaken = false;
+		Buffer   m_ScreenshotBuffer;
+		vk::DeviceSize m_ScreenshotBufferSize = 0;
 
 		GLFWwindow* m_Window = nullptr;
 

@@ -5,7 +5,15 @@
 #include "VulkanVertexBuffer.h"
 #include "VulkanTexture2D.h"
 
+#include "Diagnostics/CoveragePoints.h"
+#include "Diagnostics/ImageDiff.h"
+#include "Diagnostics/LifecycleLog.h"
+#include "Diagnostics/Profiler.h"
+#include "Diagnostics/ScopedTimer.h"
+#include "Diagnostics/Session.h"
+
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 #include <cstring>
 #include <string>
@@ -46,6 +54,7 @@ namespace Fish {
 		{
 			const CameraId id = passCameras[static_cast<size_t>(pass)];
 			if (id == k_InvalidCameraId || id >= cameraVPs.size()) {
+				Diagnostics::CoveragePoints::ResolvePassVpFallback.Hit();
 				FS_CORE_ASSERT(false, "这个 pass 没有设置相机");
 				return glm::mat4(1.0f);
 			}
@@ -98,6 +107,23 @@ namespace Fish {
 			barrier.dstAccessMask = dstAccess;
 
 			commandBuffer.pipelineBarrier(srcStage, dstStage, vk::DependencyFlags{}, nullptr, nullptr, barrier);
+			Diagnostics::Session::Get().Counters().barriers++;
+		}
+
+		// RenderDoc 的 pass 名字。debug utils 扩展只在开验证层时才启用,
+		// 没启用时调 vkCmdBeginDebugUtilsLabelEXT 会踩空函数指针。
+		void BeginDebugLabel(vk::raii::CommandBuffer& commandBuffer, const char* name)
+		{
+			if (enableValidationLayers) {
+				commandBuffer.beginDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{ .pLabelName = name });
+			}
+		}
+
+		void EndDebugLabel(vk::raii::CommandBuffer& commandBuffer)
+		{
+			if (enableValidationLayers) {
+				commandBuffer.endDebugUtilsLabelEXT();
+			}
 		}
 	}
 
@@ -136,6 +162,82 @@ namespace Fish {
 
 		m_Meshes.reserve(k_InitialMeshCount);
 		m_MeshCapacity = k_InitialMeshCount;
+
+		// 抓帧触发:FS_DIAG_CAPTURE_FRAME=<帧号>。设成 0 表示不抓。
+		if (const char* captureFrame = std::getenv("FS_DIAG_CAPTURE_FRAME")) {
+			m_CaptureAtFrame = std::strtoull(captureFrame, nullptr, 10);
+		}
+		if (const char* screenshotFrame = std::getenv("FS_DIAG_SCREENSHOT_FRAME")) {
+			m_ScreenshotAtFrame = std::strtoull(screenshotFrame, nullptr, 10);
+		}
+	}
+
+	void VulkanRendererAPI::BeginDiagnosticsSession(const std::string& sceneName)
+	{
+		using namespace Diagnostics;
+
+		const vk::StructureChain<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceDriverProperties> properties2 =
+			m_DeviceContext->physicalDevice.getProperties2<
+				vk::PhysicalDeviceProperties2, vk::PhysicalDeviceDriverProperties>();
+		const vk::PhysicalDeviceProperties& properties =
+			properties2.get<vk::PhysicalDeviceProperties2>().properties;
+		const vk::PhysicalDeviceDriverProperties& driverProperties =
+			properties2.get<vk::PhysicalDeviceDriverProperties>();
+		const QueueFamilyIndices indices = QueueFamilyIndices::findQueueFamilies(
+			m_DeviceContext->physicalDevice, m_DeviceContext->surface);
+		const std::vector<vk::QueueFamilyProperties> families =
+			m_DeviceContext->physicalDevice.getQueueFamilyProperties();
+
+		RunManifest manifest;
+
+		manifest.build.config =
+#ifdef NDEBUG
+			"Release";
+#else
+			"Debug";
+#endif
+		manifest.build.validation = enableValidationLayers;
+
+		DeviceInfo& device = manifest.device;
+		device.name = std::string(properties.deviceName.data());
+		device.vendorId = properties.vendorID;
+		device.deviceId = properties.deviceID;
+		device.driverId = static_cast<uint32_t>(driverProperties.driverID);
+		device.driverVersion =
+			std::to_string(VK_VERSION_MAJOR(properties.driverVersion)) + "." +
+			std::to_string(VK_VERSION_MINOR(properties.driverVersion)) + "." +
+			std::to_string(VK_VERSION_PATCH(properties.driverVersion)) +
+			" / " + driverProperties.driverName.data();
+		device.apiVersion =
+			std::to_string(VK_VERSION_MAJOR(properties.apiVersion)) + "." +
+			std::to_string(VK_VERSION_MINOR(properties.apiVersion)) + "." +
+			std::to_string(VK_VERSION_PATCH(properties.apiVersion));
+		device.timestampPeriod = properties.limits.timestampPeriod;
+		if (indices.graphicsFamily.has_value()) {
+			device.queueFamilyIndex = *indices.graphicsFamily;
+			device.queueCount = families[*indices.graphicsFamily].queueCount;
+			device.timestampValidBits = families[*indices.graphicsFamily].timestampValidBits;
+		}
+		m_TimestampPeriodNs = properties.limits.timestampPeriod;
+
+		manifest.run.scene = sceneName;
+		manifest.run.width = m_SwapChain.extent().width;
+		manifest.run.height = m_SwapChain.extent().height;
+		manifest.run.presentMode = vk::to_string(m_SwapChain.GetPresentMode());
+		manifest.run.swapchainFormat = vk::to_string(m_SwapChain.imageFormat());
+		manifest.run.colorSpace = vk::to_string(m_SwapChain.GetColorSpace());
+		// 前 60 帧算预热:管线创建、描述符扩容都在这段里发生。
+		manifest.run.warmupFrames = 60;
+		// 默认最多留 6 万个原始样本,约 12MB。长时间挂机采集不至于吃满内存;
+		// 要更长用 FS_DIAG_SAMPLE_FRAMES 覆盖,设 0 表示不设上限。
+		manifest.run.sampleFrames = 60'000;
+		if (const char* sampleFrames = std::getenv("FS_DIAG_SAMPLE_FRAMES")) {
+			manifest.run.sampleFrames = static_cast<uint32_t>(
+				std::strtoul(sampleFrames, nullptr, 10));
+		}
+		manifest.run.hitchThresholdNs = 33'000'000;
+
+		Session::Get().Begin(manifest);
 	}
 
 	void VulkanRendererAPI::CreateShadowResources()
@@ -336,6 +438,9 @@ namespace Fish {
 
 		m_MeshVertexBuffer = std::move(newBuffer);
 		m_VertexCapacity = capacity;
+
+		Diagnostics::CoveragePoints::BufferGrow.Hit();
+		Diagnostics::Session::Get().Counters().bufferReallocations++;
 	}
 
 	void VulkanRendererAPI::EnsureIndexCapacity(uint32_t needed)
@@ -363,6 +468,9 @@ namespace Fish {
 
 		m_MeshIndexBuffer = std::move(newBuffer);
 		m_IndexCapacity = capacity;
+
+		Diagnostics::CoveragePoints::BufferGrow.Hit();
+		Diagnostics::Session::Get().Counters().bufferReallocations++;
 	}
 
 	void VulkanRendererAPI::UploadVertices(const MeshVertex* vertices, uint32_t count, uint32_t firstVertex)
@@ -437,6 +545,7 @@ namespace Fish {
 			if (oldest.frame + k_MaxFramesInFlight > m_FrameNumber)
 				break;
 			m_DeferredBuffers.pop_front();
+			Diagnostics::CoveragePoints::BufferDeferredDestroy.Hit();
 		}
 	}
 
@@ -495,6 +604,25 @@ namespace Fish {
 		if (m_DeviceContext) {
 			m_DeviceContext->device.waitIdle();
 		}
+
+		// 场景规模要等资源导入完才知道;Session::End 在后面,会拿这份重写 manifest。
+		Diagnostics::Session::Get().SetSceneSummary(BuildSceneSummary());
+	}
+
+	Diagnostics::SceneSummary VulkanRendererAPI::BuildSceneSummary() const
+	{
+		Diagnostics::SceneSummary summary;
+		summary.meshCount = static_cast<uint32_t>(m_Meshes.size());
+		for (const Mesh& mesh : m_Meshes) {
+			summary.vertexCount += mesh.vertexCount;
+			summary.indexCount += mesh.indexCount;
+		}
+		summary.triangleCount = summary.indexCount / 3;
+		summary.instanceCount = static_cast<uint32_t>(m_LastInputItems);
+		summary.cameraCount = static_cast<uint32_t>(m_LastCameraCount);
+		summary.hasCameraVP = m_LastScene.hasCameraVP;
+		summary.cameraVP = m_LastScene.cameraVP;
+		return summary;
 	}
 
 	void VulkanRendererAPI::createInstance()
@@ -608,6 +736,15 @@ namespace Fish {
 
 			commandBuffer.bindVertexBuffers(0, *target.buffer.getHandle(), { 0 });
 			commandBuffer.draw(vertexCount, 1, 0, 0);
+
+			Diagnostics::FrameCounters& counters = Diagnostics::Session::Get().Counters();
+			counters.batchCount++;
+			counters.batchDraws++;
+			counters.drawnMain++;
+			counters.pipelineBinds++;
+			counters.pushConstantCalls++;
+			counters.nonIndexedDraws++;
+			Diagnostics::CoveragePoints::RenderBatchPath.Hit();
 		}
 
 		// 顶点已经进了 GPU 缓冲,CPU 侧这段这一帧不再需要。
@@ -620,10 +757,31 @@ namespace Fish {
 		const std::vector<glm::mat4>& cameraVPs,
 		const std::array<CameraId, k_RenderPassCount>& passCameras)
 	{
+		FS_PROFILE_SCOPE("VulkanRendererAPI::DrawFrame");
+		using namespace Diagnostics;
+
+		Session& diag = Session::Get();
+		FrameTimings timings;
+
+		// 从上一次进 DrawFrame 到这一次,包含上一帧 present 和这一帧 OnUpdate,
+		// 才是帧循环的周期;不能用 present 到 present,那样漏掉 CPU 更新。
+		const uint64_t frameStartNs = NowNs();
+		if (m_LastFrameStartNs != 0)
+			timings.wallIntervalNs = frameStartNs - m_LastFrameStartNs;
+		m_LastFrameStartNs = frameStartNs;
+
+		m_LastInputItems  = items.size();
+		m_LastCameraCount = cameraVPs.size();
+
 		EnsureRenderState();
 
 		const glm::mat4 mainVP   = ResolvePassVP(cameraVPs, passCameras, RenderPass::Main);
 		const glm::mat4 shadowVP = ResolvePassVP(cameraVPs, passCameras, RenderPass::Shadow);
+
+		m_LastScene.hasCameraVP = true;
+		for (int column = 0; column < 4; ++column)
+			for (int row = 0; row < 4; ++row)
+				m_LastScene.cameraVP[column * 4 + row] = mainVP[column][row];
 
 		if (m_FramebufferResized) {
 			m_FramebufferResized = false;
@@ -632,8 +790,50 @@ namespace Fish {
 
 		FrameData& frame = m_Frames.current();
 
-		if (m_DeviceContext->device.waitForFences(*frame.inFlightFence(), vk::True, UINT64_MAX) != vk::Result::eSuccess) {
-			throw std::runtime_error("failed to wait for in-flight fence");
+		{
+			FS_PROFILE_SCOPE("Frame::WaitFence");
+			ScopedTimer timer(timings.waitFenceNs);
+			if (m_DeviceContext->device.waitForFences(*frame.inFlightFence(), vk::True, UINT64_MAX) != vk::Result::eSuccess) {
+				throw std::runtime_error("failed to wait for in-flight fence");
+			}
+		}
+
+		// 等过这一槽的 fence 之后,上一轮写进去的时间戳才可读。读的是"上一轮"
+		// 的 GPU 时间 —— GPU 通常比 CPU 慢一两帧,这是时间戳查询的固有延迟。
+		if (diag.Active() && frame.HasTimestamps() && frame.TimestampPending()) {
+			uint64_t values[2] = { 0, 0 };
+			const vk::Result queryResult = frame.timestampQueryPool().getResults(
+				0, 2, sizeof(values), values, sizeof(uint64_t), vk::QueryResultFlagBits::e64);
+			if (queryResult == vk::Result::eSuccess) {
+				const uint32_t validBits = frame.TimestampValidBits();
+				const uint64_t mask = validBits >= 64 ? ~0ull : ((1ull << validBits) - 1ull);
+				const uint64_t beginTicks = values[0] & mask;
+				const uint64_t endTicks   = values[1] & mask;
+				if (endTicks >= beginTicks) {
+					timings.gpuTotalNs = static_cast<uint64_t>(
+						static_cast<double>(endTicks - beginTicks) * m_TimestampPeriodNs);
+				}
+			}
+			frame.SetTimestampPending(false);
+		}
+
+		GpuStats gpu;
+		if (frame.HasStatistics() && frame.StatisticsPending()) {
+			if (diag.Active()) {
+				// 五个值按创建时 flag 的顺序排列。
+				uint64_t values[5] = { 0, 0, 0, 0, 0 };
+				const vk::Result queryResult = frame.statisticsQueryPool().getResults(
+					0, 1, sizeof(values), values, sizeof(uint64_t), vk::QueryResultFlagBits::e64);
+				if (queryResult == vk::Result::eSuccess) {
+					gpu.valid = true;
+					gpu.inputAssemblyVertices      = values[0];
+					gpu.inputAssemblyPrimitives    = values[1];
+					gpu.vertexShaderInvocations    = values[2];
+					gpu.fragmentShaderInvocations  = values[3];
+					gpu.computeShaderInvocations   = values[4];
+				}
+			}
+			frame.SetStatisticsPending(false);
 		}
 
 		// 帧号在等过 fence 之后才自增 —— 这个等待才是回收判据的来源。
@@ -641,25 +841,76 @@ namespace Fish {
 		ReclaimTextures();
 		ReclaimBuffers();
 
+		// 截图:只在这一帧把交换链图拷到 host buffer,present 之后 waitIdle 再读。
+		// waitIdle 会拖慢这一次帧循环,但截图是诊断产物,不是性能样本。
+		const bool takeScreenshot = diag.Active() && m_ScreenshotAtFrame != 0 &&
+			!m_ScreenshotTaken && m_FrameNumber == m_ScreenshotAtFrame;
+		const vk::Extent2D screenshotExtent = m_SwapChain.extent();
+		const vk::DeviceSize screenshotBytes =
+			static_cast<vk::DeviceSize>(screenshotExtent.width) * screenshotExtent.height * 4;
+		if (takeScreenshot && m_ScreenshotBufferSize < screenshotBytes) {
+			m_ScreenshotBuffer = Buffer(screenshotBytes, vk::BufferUsageFlagBits::eTransferDst,
+				vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+				m_DeviceContext.get());
+			m_ScreenshotBufferSize = screenshotBytes;
+		}
+
 		// 阴影 pass 和主 pass 各推一遍逐物体数据,所以按两倍预留。
 		frame.EnsureUboCapacity(m_DescriptorAllocator, static_cast<uint32_t>(items.size() * 2));
 
-		auto [result, imageIndex] = m_SwapChain.handle().acquireNextImage(
-			UINT64_MAX, *frame.presentCompleteSemaphore(), nullptr);
+		vk::Result acquireResult = vk::Result::eSuccess;
+		uint32_t   imageIndex = 0;
+		{
+			FS_PROFILE_SCOPE("Frame::Acquire");
+			ScopedTimer timer(timings.acquireNs);
+			const vk::ResultValue<uint32_t> acquired = m_SwapChain.handle().acquireNextImage(
+				UINT64_MAX, *frame.presentCompleteSemaphore(), nullptr);
+			acquireResult = acquired.result;
+			imageIndex = acquired.value;
+		}
 
-		if (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eErrorSurfaceLostKHR) {
+		if (acquireResult == vk::Result::eErrorOutOfDateKHR || acquireResult == vk::Result::eErrorSurfaceLostKHR) {
+			CoveragePoints::PresentOutOfDate.Hit();
 			m_SwapChain.recreate();
 			return;
 		}
-		if (result != vk::Result::eSuccess && result != vk::Result::eSuboptimalKHR) {
+		if (acquireResult != vk::Result::eSuccess && acquireResult != vk::Result::eSuboptimalKHR) {
 			throw std::runtime_error("failed to acquire swap chain image");
 		}
+		if (acquireResult == vk::Result::eSuboptimalKHR)
+			CoveragePoints::PresentSuboptimal.Hit();
 
 		m_DeviceContext->device.resetFences(*frame.inFlightFence());
 
+		// 抓帧请求只包住"下一次 BeginFrame/EndFrame",所以要在 BeginFrame 之前发。
+		if (diag.Active() && !m_CaptureScheduled && m_CaptureAtFrame != 0 &&
+			m_FrameNumber == m_CaptureAtFrame) {
+			m_CaptureScheduled = true;
+			if (!diag.RequestCapture()) {
+				LifecycleLog::Get().OnEvent("capture.unavailable",
+					"FS_DIAG_CAPTURE_FRAME: RenderDoc 没注入进程");
+			}
+		}
+
+		diag.BeginFrame(m_FrameNumber);
+		FrameCounters& counters = diag.Counters();
+		counters.inputItems = items.size();
+
 		vk::raii::CommandBuffer& commandBuffer = frame.commandBuffer();
 		commandBuffer.reset();
+		const uint64_t recordStartNs = Diagnostics::NowNs();
 		commandBuffer.begin(vk::CommandBufferBeginInfo{});
+
+		if (frame.HasTimestamps()) {
+			commandBuffer.resetQueryPool(*frame.timestampQueryPool(), 0, 2);
+			commandBuffer.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe,
+				*frame.timestampQueryPool(), 0);
+		}
+		if (frame.HasStatistics()) {
+			commandBuffer.resetQueryPool(*frame.statisticsQueryPool(), 0, 1);
+			commandBuffer.beginQuery(*frame.statisticsQueryPool(), 0);
+		}
+		BeginDebugLabel(commandBuffer, "Frame");
 
 		// 环形缓冲的写游标归零。放在两条 pass 之前是安全的:到这个点已经等过
 		// 这个帧槽的 fence,GPU 不再读它那块 UBO 了。
@@ -695,6 +946,7 @@ namespace Fish {
 			shadowRendering.pDepthAttachment = &shadowDepth;
 
 			commandBuffer.beginRendering(shadowRendering);
+			BeginDebugLabel(commandBuffer, "ShadowPass");
 
 			vk::Viewport shadowViewport{ 0.0f, 0.0f,
 				static_cast<float>(k_ShadowMapSize), static_cast<float>(k_ShadowMapSize), 0.0f, 1.0f };
@@ -713,6 +965,7 @@ namespace Fish {
 
 			commandBuffer.pushConstants<glm::mat4>(m_PipelineCache->layout(),
 				vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0, shadowVP);
+			counters.pushConstantCalls++;
 
 			const PipelineDesc shadowDesc{
 				.vertexModule   = shadowShader->module(),
@@ -726,13 +979,17 @@ namespace Fish {
 			vk::raii::Pipeline& shadowPipeline =
 				m_PipelineCache->GetOrCreate(shadowDesc, shadowShader->vertexInput());
 			commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *shadowPipeline);
+			counters.pipelineBinds++;
 
 			// set 1(阴影图)在这个 pass 里用不到,不绑;set 0 逐物体换 dynamic offset。
 			bool shadowBuffersBound = false;
 			for (const Instance& instance : items) {
-				if (!instance.castsShadow)
+				if (!instance.castsShadow) {
+					counters.skippedNoShadow++;
 					continue;
+				}
 				if (instance.meshId >= m_Meshes.size()) {
+					counters.skippedInvalidMesh++;
 					FS_CORE_ASSERT(false, "Instance.meshId 超出 mesh 表");
 					continue;
 				}
@@ -742,6 +999,7 @@ namespace Fish {
 					instance.color, instance.textureSlot, instance.samplerSlot);
 				commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
 					m_PipelineCache->layout(), k_ObjectUboSet, *frame.descriptorSet(), dynamicOffset);
+				counters.descriptorSetBinds++;
 
 				if (!shadowBuffersBound) {
 					commandBuffer.bindVertexBuffers(0, *m_MeshVertexBuffer.getHandle(), { 0 });
@@ -750,15 +1008,22 @@ namespace Fish {
 					shadowBuffersBound = true;
 				}
 
+				CoveragePoints::RenderMeshPath.Hit();
 				if (mesh.indexCount > 0) {
 					commandBuffer.drawIndexed(mesh.indexCount, 1, mesh.firstIndex,
 						static_cast<int32_t>(mesh.firstVertex), 0);
+					counters.indexedDraws++;
+					CoveragePoints::RenderIndexed.Hit();
 				}
 				else {
 					commandBuffer.draw(mesh.vertexCount, 1, mesh.firstVertex, 0);
+					counters.nonIndexedDraws++;
+					CoveragePoints::RenderNonIndexed.Hit();
 				}
+				counters.drawnShadow++;
 			}
 
+			EndDebugLabel(commandBuffer);
 			commandBuffer.endRendering();
 
 			// 主 pass 要从片元着色器采样这张图,写完才能读。
@@ -810,6 +1075,7 @@ namespace Fish {
 		renderingInfo.pDepthAttachment = &depthAttachment;
 
 		commandBuffer.beginRendering(renderingInfo);
+		BeginDebugLabel(commandBuffer, "MainPass");
 
 		const vk::Extent2D extent = m_SwapChain.extent();
 
@@ -838,6 +1104,7 @@ namespace Fish {
 		if (m_TextureTableSet != nullptr) {
 			commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
 				m_PipelineCache->layout(), k_TextureSet, *m_TextureTableSet, nullptr);
+			counters.descriptorSetBinds++;
 		}
 
 		// 光是全局量,整帧推一次。viewProj 现在也是每 pass 一次 —— 相机不再跟着
@@ -859,6 +1126,7 @@ namespace Fish {
 			commandBuffer.pushConstants<glm::mat4>(m_PipelineCache->layout(),
 				vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
 				offsetof(PushConstants, lightViewProj), shadowVP);
+			counters.pushConstantCalls += 3;
 		}
 
 		vk::Pipeline boundPipeline = nullptr;
@@ -867,10 +1135,13 @@ namespace Fish {
 		for (const Instance& instance : items) {
 			auto shader = std::dynamic_pointer_cast<VulkanShader>(instance.shader);
 			FS_CORE_ASSERT(shader, "Instance.shader 不是 Vulkan 的");
-			if (!shader)
+			if (!shader) {
+				counters.skippedInvalidMesh++;
 				continue;
+			}
 
 			if (instance.meshId >= m_Meshes.size()) {
+				counters.skippedInvalidMesh++;
 				FS_CORE_ASSERT(false, "Instance.meshId 超出 mesh 表");
 				continue;
 			}
@@ -889,12 +1160,16 @@ namespace Fish {
 			if (*pipeline != boundPipeline) {
 				commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline);
 				boundPipeline = *pipeline;
+				counters.pipelineBinds++;
+				if (counters.pipelineBinds > 1)
+					counters.pipelineSwitches++;
 			}
 
 			const uint32_t dynamicOffset = frame.PushObjectUbo(instance.transform, instance.color,
 				instance.textureSlot, instance.samplerSlot);
 			commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
 				m_PipelineCache->layout(), k_ObjectUboSet, *frame.descriptorSet(), dynamicOffset);
+			counters.descriptorSetBinds++;
 
 			// 所有 mesh 共用一份顶点/索引缓冲,这里只绑一次。
 			if (!meshBuffersBound) {
@@ -904,55 +1179,155 @@ namespace Fish {
 				meshBuffersBound = true;
 			}
 
+			CoveragePoints::RenderMeshPath.Hit();
 			if (mesh.indexCount > 0) {
 				commandBuffer.drawIndexed(mesh.indexCount, 1, mesh.firstIndex,
 					static_cast<int32_t>(mesh.firstVertex), 0);
+				counters.indexedDraws++;
+				CoveragePoints::RenderIndexed.Hit();
 			}
 			else {
 				commandBuffer.draw(mesh.vertexCount, 1, mesh.firstVertex, 0);
+				counters.nonIndexedDraws++;
+				CoveragePoints::RenderNonIndexed.Hit();
 			}
+			counters.drawnMain++;
 		}
 
 		// 批在 per-item 之后画。两条路并存,顺序是定死的:批里的东西盖在上面。
 		RecordBatches(commandBuffer, mainVP);
 
+		EndDebugLabel(commandBuffer);
 		commandBuffer.endRendering();
 
-		transitionSwapImage(commandBuffer, m_SwapChain.images()[imageIndex],
-			vk::ImageLayout::eColorAttachmentOptimal, vk::ImageLayout::ePresentSrcKHR,
-			vk::AccessFlagBits::eColorAttachmentWrite, vk::AccessFlagBits::eNone,
-			vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::PipelineStageFlagBits::eBottomOfPipe,
-			vk::ImageAspectFlagBits::eColor);
+		if (frame.HasStatistics()) {
+			commandBuffer.endQuery(*frame.statisticsQueryPool(), 0);
+			frame.SetStatisticsPending(true);
+		}
 
+		if (takeScreenshot) {
+			const vk::Image swapImage = m_SwapChain.images()[imageIndex];
+
+			transitionSwapImage(commandBuffer, swapImage,
+				vk::ImageLayout::eColorAttachmentOptimal, vk::ImageLayout::eTransferSrcOptimal,
+				vk::AccessFlagBits::eColorAttachmentWrite, vk::AccessFlagBits::eTransferRead,
+				vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::PipelineStageFlagBits::eTransfer,
+				vk::ImageAspectFlagBits::eColor);
+
+			const vk::BufferImageCopy region{
+				.bufferOffset      = 0,
+				.bufferRowLength   = 0,
+				.bufferImageHeight = 0,
+				.imageSubresource  = { .aspectMask = vk::ImageAspectFlagBits::eColor,
+					.mipLevel = 0, .baseArrayLayer = 0, .layerCount = 1 },
+				.imageOffset       = { 0, 0, 0 },
+				.imageExtent       = { screenshotExtent.width, screenshotExtent.height, 1 } };
+			commandBuffer.copyImageToBuffer(swapImage, vk::ImageLayout::eTransferSrcOptimal,
+				*m_ScreenshotBuffer.getHandle(), region);
+
+			transitionSwapImage(commandBuffer, swapImage,
+				vk::ImageLayout::eTransferSrcOptimal, vk::ImageLayout::ePresentSrcKHR,
+				vk::AccessFlagBits::eTransferRead, vk::AccessFlagBits::eNone,
+				vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eBottomOfPipe,
+				vk::ImageAspectFlagBits::eColor);
+		}
+		else {
+			transitionSwapImage(commandBuffer, m_SwapChain.images()[imageIndex],
+				vk::ImageLayout::eColorAttachmentOptimal, vk::ImageLayout::ePresentSrcKHR,
+				vk::AccessFlagBits::eColorAttachmentWrite, vk::AccessFlagBits::eNone,
+				vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::PipelineStageFlagBits::eBottomOfPipe,
+				vk::ImageAspectFlagBits::eColor);
+		}
+
+		if (frame.HasTimestamps()) {
+			commandBuffer.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe,
+				*frame.timestampQueryPool(), 1);
+			// 下一轮等过本槽 fence 之后才读得到。
+			frame.SetTimestampPending(true);
+		}
+
+		EndDebugLabel(commandBuffer);
 		commandBuffer.end();
+		timings.recordNs = Diagnostics::NowNs() - recordStartNs;
 
-		vk::PipelineStageFlags waitDestinationStageMask(vk::PipelineStageFlagBits::eColorAttachmentOutput);
-		const vk::SubmitInfo submitInfo{
-			.waitSemaphoreCount = 1,
-			.pWaitSemaphores = &*frame.presentCompleteSemaphore(),
-			.pWaitDstStageMask = &waitDestinationStageMask,
-			.commandBufferCount = 1,
-			.pCommandBuffers = &*commandBuffer,
-			.signalSemaphoreCount = 1,
-			.pSignalSemaphores = &*m_SwapChain.renderFinishedSemaphore(imageIndex)
-		};
-		m_DeviceContext->graphicsQueue.submit(submitInfo, *frame.inFlightFence());
+		vk::Result presentResult = vk::Result::eSuccess;
+		{
+			FS_PROFILE_SCOPE("Frame::Submit");
+			ScopedTimer timer(timings.submitNs);
 
-		const vk::PresentInfoKHR presentInfo{
-			.waitSemaphoreCount = 1,
-			.pWaitSemaphores = &*m_SwapChain.renderFinishedSemaphore(imageIndex),
-			.swapchainCount = 1,
-			.pSwapchains = &*m_SwapChain.handle(),
-			.pImageIndices = &imageIndex
-		};
-		result = m_DeviceContext->presentQueue.presentKHR(presentInfo);
+			vk::PipelineStageFlags waitDestinationStageMask(vk::PipelineStageFlagBits::eColorAttachmentOutput);
+			const vk::SubmitInfo submitInfo{
+				.waitSemaphoreCount = 1,
+				.pWaitSemaphores = &*frame.presentCompleteSemaphore(),
+				.pWaitDstStageMask = &waitDestinationStageMask,
+				.commandBufferCount = 1,
+				.pCommandBuffers = &*commandBuffer,
+				.signalSemaphoreCount = 1,
+				.pSignalSemaphores = &*m_SwapChain.renderFinishedSemaphore(imageIndex)
+			};
+			m_DeviceContext->graphicsQueue.submit(submitInfo, *frame.inFlightFence());
+		}
 
-		if (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eSuboptimalKHR
-			|| result == vk::Result::eErrorSurfaceLostKHR) {
+		{
+			FS_PROFILE_SCOPE("Frame::Present");
+			ScopedTimer timer(timings.presentNs);
+
+			const vk::PresentInfoKHR presentInfo{
+				.waitSemaphoreCount = 1,
+				.pWaitSemaphores = &*m_SwapChain.renderFinishedSemaphore(imageIndex),
+				.swapchainCount = 1,
+				.pSwapchains = &*m_SwapChain.handle(),
+				.pImageIndices = &imageIndex
+			};
+			presentResult = m_DeviceContext->presentQueue.presentKHR(presentInfo);
+		}
+
+		if (presentResult == vk::Result::eErrorOutOfDateKHR ||
+			presentResult == vk::Result::eErrorSurfaceLostKHR) {
+			CoveragePoints::PresentOutOfDate.Hit();
 			m_FramebufferResized = true;
 		}
-		else if (result != vk::Result::eSuccess) {
+		else if (presentResult == vk::Result::eSuboptimalKHR) {
+			CoveragePoints::PresentSuboptimal.Hit();
+			m_FramebufferResized = true;
+		}
+		else if (presentResult != vk::Result::eSuccess) {
 			throw std::runtime_error("failed to present swap chain image");
+		}
+
+		// EndFrame 必须在 present 之后:RenderDoc 的 .rdc 要包含 present 这一步。
+		diag.EndFrame(timings, gpu);
+
+		if (takeScreenshot) {
+			m_ScreenshotTaken = true;
+			m_DeviceContext->device.waitIdle();
+
+			void* mapped = m_ScreenshotBuffer.map(0, screenshotBytes);
+			if (mapped) {
+				// 交换链是 BGRA;BMP writer 按 RGBA 取通道,先转一次。
+				const bool sourceIsBgra = m_SwapChain.imageFormat() == vk::Format::eB8G8R8A8Srgb ||
+					m_SwapChain.imageFormat() == vk::Format::eB8G8R8A8Unorm;
+				const auto* source = static_cast<const uint8_t*>(mapped);
+				std::vector<uint8_t> rgba(static_cast<size_t>(screenshotBytes));
+				for (size_t i = 0; i + 3 < rgba.size(); i += 4) {
+					rgba[i + 0] = sourceIsBgra ? source[i + 2] : source[i + 0];
+					rgba[i + 1] = source[i + 1];
+					rgba[i + 2] = sourceIsBgra ? source[i + 0] : source[i + 2];
+					rgba[i + 3] = 255;
+				}
+
+				const std::string path = diag.ArtifactPath(
+					"screenshot_frame" + std::to_string(m_FrameNumber) + ".bmp");
+				std::string error;
+				const ImageBuffer image{ rgba.data(), screenshotExtent.width, screenshotExtent.height, 4 };
+				if (WriteBmp(image, path, &error)) {
+					LifecycleLog::Get().OnEvent("screenshot", path);
+				}
+				else {
+					LifecycleLog::Get().OnEvent("screenshot.failed", error);
+				}
+				m_ScreenshotBuffer.unmap();
+			}
 		}
 
 		m_Frames.advance();

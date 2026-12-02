@@ -25,8 +25,8 @@ namespace Fish {
 
     // 采样用的色彩图。usage / tiling / 采样数 / 内存属性由 Image 按类型写死。
     //
-    // TODO: mipLevels > 1 现在没有填充手段 —— 带 mip 的导入和运行期生成都没做,
-    // 上传只写第 0 层(见 Image::copyFrom)。
+    // mipLevels > 1 时由 texture::loadFromFile 从第 0 层 blit 生成;
+    // 文件自带的 mip 链仍未导入,上传只写第 0 层(见 Image::copyFrom)。
     struct TextureDesc
     {
         ImageExtent   extent;

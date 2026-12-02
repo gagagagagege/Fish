@@ -2,6 +2,9 @@
 
 #include "VulkanImage.h"
 
+#include "Diagnostics/CoveragePoints.h"
+#include "Diagnostics/LifecycleLog.h"
+
 #include <algorithm>
 #include <cassert>
 #include <iostream>
@@ -93,7 +96,9 @@ namespace Fish {
 		createInfo.imageColorSpace = surfaceFormat.colorSpace;
 		createInfo.imageExtent = extent;
 		createInfo.imageArrayLayers = 1;
-		createInfo.imageUsage = vk::ImageUsageFlagBits::eColorAttachment;
+		// eTransferSrc 给诊断截图用:present 之前把图拷进 host buffer。
+		createInfo.imageUsage = vk::ImageUsageFlagBits::eColorAttachment |
+			vk::ImageUsageFlagBits::eTransferSrc;
 
 		QueueFamilyIndices indices = QueueFamilyIndices::findQueueFamilies(m_context->physicalDevice, m_context->surface);
 		uint32_t queueFamilyIndices[] = { indices.graphicsFamily.value(), indices.presentFamily.value() };
@@ -119,6 +124,8 @@ namespace Fish {
 
 		m_images = out.getImages();
 		m_imageFormat = surfaceFormat.format;
+		m_colorSpace = surfaceFormat.colorSpace;
+		m_presentMode = presentMode;
 		m_extent = extent;
 
 		// 深度图跟着交换链走:尺寸跟 extent,数量跟 imageCount。create() 是初始构造和
@@ -148,6 +155,8 @@ namespace Fish {
 		}
 		catch (const std::exception& e) {
 			std::cerr << "swap chain recreation deferred: " << e.what() << '\n';
+			Diagnostics::LifecycleLog::Get().OnEvent("swapchain.recreate_deferred", e.what());
+			Diagnostics::CoveragePoints::SwapchainRecreateDeferred.Hit();
 			return;
 		}
 
@@ -161,6 +170,11 @@ namespace Fish {
 		// 两个 create 函数都 assert 了"进去之前是空的",漏了这句会直接 abort。
 		m_renderFinishedSemaphores.clear();
 		createRenderFinishedSemaphores();
+
+		Diagnostics::LifecycleLog::Get().OnEvent("swapchain.recreate",
+			std::to_string(m_extent.width) + "x" + std::to_string(m_extent.height) +
+			", " + std::to_string(m_images.size()) + " images");
+		Diagnostics::CoveragePoints::SwapchainRecreate.Hit();
 	}
 
 	void SwapChain::createImageViews()

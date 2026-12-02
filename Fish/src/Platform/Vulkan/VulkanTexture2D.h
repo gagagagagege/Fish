@@ -21,7 +21,8 @@ namespace Fish {
 	{
 	public:
 		VulkanTexture2D(VulkanContext* context, CommandPool& transientPool,
-			VulkanRendererAPI* owner, const std::string& path);
+			VulkanRendererAPI* owner, const std::string& path,
+			bool generateMipmaps = false, uint32_t mipLevels = 1);
 		~VulkanTexture2D() override;
 
 		uint32_t GetWidth() const override;

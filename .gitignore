@@ -16,3 +16,8 @@ imgui.ini
 
 # 截图
 截图/
+
+# 诊断工具的可执行文件和下载缓存;install_tools.ps1 会重新拉。
+Tools/_downloads/
+Tools/tracy/
+Tools/renderdoc/

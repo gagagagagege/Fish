@@ -3,6 +3,11 @@
 #include "Input.h"
 #include"Renderer/Renderer.h"
 
+#include "Diagnostics/CoveragePoints.h"
+#include "Diagnostics/LifecycleLog.h"
+#include "Diagnostics/Profiler.h"
+#include "Diagnostics/Session.h"
+
 namespace Fish {
 
 #define BIND_EVENT_FN(x) std::bind(&Application::x, this, std::placeholders::_1)
@@ -17,6 +22,10 @@ namespace Fish {
         Input::Init(static_cast<GLFWwindow*>(m_Window->GetNativeWindow()));
 
         Renderer::Init(m_Window->GetNativeWindow());
+
+        // 设备、交换链这时候已经建好,manifest 里能填身份信息。
+        // layer 还没挂载,场景规模等后端析构时补。
+        Renderer::BeginDiagnosticsSession("Layer3D");
 
         //SetEventCallback把EventCallback设置成了OnEvent函数，每当执行到EventCallback，都会直接跳转到下面OnEvent的定义，所以window还是不知道application
         //因为没有发生替换，只是跳转
@@ -45,6 +54,10 @@ namespace Fish {
         Renderer::WaitIdle();
         m_LayerStack.Clear();
         Renderer::Shutdown();
+
+        // 后端已经析构:GPU 资源全部释放,End 的显存快照才是"结束时"的值。
+        // summary/memory/coverage/validation/events 也都在这一步落盘。
+        Diagnostics::Session::Get().End();
     }
 
     void Application::PushLayer(Layer* layer) {
@@ -77,18 +90,17 @@ namespace Fish {
 
     void Application::run() {
         while (m_Running) {
+            FS_PROFILE_SCOPE("Application::Frame");
             float time = (float)glfwGetTime();
             Timestep timestep = time - m_LastFrameTime;
             m_LastFrameTime = time;
 
-            if (!m_minimized) {
-                // 先全部更新,再画一帧。layer 的 Submit 只入队,不碰命令缓冲
-                // —— 命令缓冲只在 DrawFrame 里开着。
-                for (Layer* layer : m_LayerStack) {
-                    layer->OnUpdate(timestep);
-                }
-                Renderer::DrawFrame();
+            // 先全部更新,再画一帧。layer 的 Submit 只入队,不碰命令缓冲
+            // —— 命令缓冲只在 DrawFrame 里开着。
+            for (Layer* layer : m_LayerStack) {
+                layer->OnUpdate(timestep);
             }
+            Renderer::DrawFrame();
 
             // OPENGL 遗留:ImGui 层暂时不建,判空跳过。归 M6。
             if (m_ImGuiLayer) {
@@ -105,15 +117,32 @@ namespace Fish {
     bool Application::OnWindowClose(WindowCloseEvent& e)
     {
         m_Running = false;
+        Diagnostics::LifecycleLog::Get().OnEvent("app.exit", "");
         return true;
 
     }
     bool Application::OnWindowResize(WindowResizeEvent& e)
     {
-        if (e.GetWidth() == 0 || e.GetHeight() == 0) {
-            m_minimized = true;
+        const uint32_t width = e.GetWidth();
+        const uint32_t height = e.GetHeight();
+
+        if (width == 0 || height == 0) {
+            if (!m_WindowMinimized) {
+                m_WindowMinimized = true;
+                Diagnostics::LifecycleLog::Get().OnEvent("window.minimized", "");
+                Diagnostics::CoveragePoints::WindowMinimized.Hit();
+            }
         }
-        m_minimized = false;
+        else {
+            Diagnostics::LifecycleLog::Get().OnEvent("window.resize",
+                std::to_string(width) + "x" + std::to_string(height));
+            if (m_WindowMinimized) {
+                m_WindowMinimized = false;
+                Diagnostics::LifecycleLog::Get().OnEvent("window.restored", "");
+                Diagnostics::CoveragePoints::WindowRestored.Hit();
+            }
+        }
+
         Renderer::NotifyWindowResized();
 
         return false;

@@ -3,6 +3,10 @@
 #include "VulkanBuffer.h"
 #include "VulkanContext.h"
 
+#include "Diagnostics/CoveragePoints.h"
+#include "Diagnostics/MemoryTracker.h"
+
+#include <algorithm>
 #include <stdexcept>
 
 namespace Fish {
@@ -47,12 +51,11 @@ namespace Fish {
 	{
 		const vk::Format format = ToVkFormat(desc.format);
 
-		// usage:上传要 TransferDst,采样要 Sampled。Storage 按设备支持加 ——
-		// sRGB 格式在不少驱动上没有 STORAGE_IMAGE(本机就没有),无条件带上验证层会报
-		// 02251 / 02275。
-		//
-		// 没有 TransferSrc —— blit 生成 mip 那条路做的时候再加,blit 的源要它。
-		vk::ImageUsageFlags usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst;
+		// usage:上传要 TransferDst,采样要 Sampled,blit 生成 mip 时每一层都要当源,所以
+		// 还要 TransferSrc。Storage 按设备支持加 —— sRGB 格式在不少驱动上没有
+		// STORAGE_IMAGE(本机就没有),无条件带上验证层会报 02251 / 02275。
+		vk::ImageUsageFlags usage = vk::ImageUsageFlagBits::eSampled
+			| vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst;
 
 		const auto formatProperties =
 			context->physicalDevice.getFormatProperties2<vk::FormatProperties2, vk::FormatProperties3>(format);
@@ -78,6 +81,7 @@ namespace Fish {
 	{
 		m_extent = extent;
 		m_format = format;
+		m_mipLevels = mipLevels;
 
 		// tiling 固定 eOptimal:CPU 摸不到,所以上传必须经 staging buffer。
 		vk::ImageCreateInfo imageInfo{
@@ -101,6 +105,28 @@ namespace Fish {
 
 		// view 的层数跟图的 mip 层数走,array 层数跟图走 —— 少一样就采不到那部分内容。
 		m_view = createView(m_image, format, context->device, mipLevels, layerCount);
+
+		// 放到最后:构造函数中途抛异常时 ~Image 不会跑,这里还没记账,
+		// 不会留下一条无法释放的计数。
+		m_allocationSize = memRequirements.size;
+		m_memoryTypeIndex = allocInfo.memoryTypeIndex;
+		Diagnostics::MemoryTracker::Get().OnAllocate(
+			m_allocationSize, Diagnostics::MemoryKind::Image, m_memoryTypeIndex);
+	}
+
+	Image::~Image()
+	{
+		ReleaseMemoryAccounting();
+	}
+
+	void Image::ReleaseMemoryAccounting()
+	{
+		if (m_allocationSize == 0)
+			return;
+
+		Diagnostics::MemoryTracker::Get().OnFree(
+			m_allocationSize, Diagnostics::MemoryKind::Image, m_memoryTypeIndex);
+		m_allocationSize = 0;
 	}
 
 	vk::raii::ImageView Image::createView(vk::Image const& image, vk::Format format, vk::raii::Device& device,
@@ -115,7 +141,8 @@ namespace Fish {
 		return vk::raii::ImageView(device, viewInfo);
 	}
 
-	void Image::transitionLayout(vk::raii::CommandBuffer& commandBuffer, vk::ImageLayout oldLayout, vk::ImageLayout newLayout)
+	void Image::transitionLayout(vk::raii::CommandBuffer& commandBuffer, vk::ImageLayout oldLayout, vk::ImageLayout newLayout,
+		uint32_t levelCount)
 	{
 		vk::PipelineStageFlags sourceStage{};
 		vk::PipelineStageFlags destinationStage{};
@@ -125,7 +152,7 @@ namespace Fish {
 							   .srcQueueFamilyIndex = vk::QueueFamilyIgnored,
 							   .dstQueueFamilyIndex = vk::QueueFamilyIgnored,
 							   .image = m_image,
-							   .subresourceRange = {.aspectMask = vk::ImageAspectFlagBits::eColor, .levelCount = 1, .layerCount = 1} };
+							   .subresourceRange = {.aspectMask = AspectOf(m_format), .levelCount = levelCount, .layerCount = 1} };
 		if (oldLayout == vk::ImageLayout::eUndefined && newLayout == vk::ImageLayout::eTransferDstOptimal)
 		{
 			barrier.srcAccessMask = {};
@@ -147,6 +174,7 @@ namespace Fish {
 			throw std::invalid_argument("unsupported layout transition!");
 		}
 		commandBuffer.pipelineBarrier(sourceStage, destinationStage, {}, {}, nullptr, barrier);
+		Diagnostics::CoveragePoints::ImageTransitionLayout.Hit();
 	}
 
 	void Image::copyFrom(vk::raii::CommandBuffer& commandBuffer, const vk::raii::Buffer& srcBuffer, uint32_t width, uint32_t height)
@@ -160,5 +188,81 @@ namespace Fish {
 						   .imageOffset = {0, 0, 0},
 						   .imageExtent = {width, height, 1} };
 		commandBuffer.copyBufferToImage(srcBuffer, m_image, vk::ImageLayout::eTransferDstOptimal, region);
+	}
+
+	void Image::generateMipmaps(vk::raii::CommandBuffer& commandBuffer)
+	{
+		if (m_mipLevels <= 1)
+			return;
+
+		Diagnostics::CoveragePoints::ImageMipUpload.Hit();
+
+		const vk::ImageAspectFlags aspect = AspectOf(m_format);
+
+		uint32_t width  = m_extent.width;
+		uint32_t height = m_extent.height;
+
+		for (uint32_t level = 0; level + 1 < m_mipLevels; ++level) {
+			// 第 level 层刚写完,转成 blit 源;目标层在进入这个函数前已经是 TransferDstOptimal。
+			const vk::ImageMemoryBarrier toSrc{
+				.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+				.dstAccessMask = vk::AccessFlagBits::eTransferRead,
+				.oldLayout = vk::ImageLayout::eTransferDstOptimal,
+				.newLayout = vk::ImageLayout::eTransferSrcOptimal,
+				.srcQueueFamilyIndex = vk::QueueFamilyIgnored,
+				.dstQueueFamilyIndex = vk::QueueFamilyIgnored,
+				.image = m_image,
+				.subresourceRange = {.aspectMask = aspect, .baseMipLevel = level, .levelCount = 1,
+					.baseArrayLayer = 0, .layerCount = 1} };
+			commandBuffer.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+				vk::PipelineStageFlagBits::eTransfer, {}, {}, nullptr, toSrc);
+
+			const uint32_t nextWidth  = std::max(1u, width >> 1);
+			const uint32_t nextHeight = std::max(1u, height >> 1);
+
+			// offsets[1] 是开区间:整层缩到整层,不取子区域。
+			vk::ImageBlit blit{};
+			blit.srcSubresource = {.aspectMask = aspect, .mipLevel = level, .baseArrayLayer = 0, .layerCount = 1};
+			blit.srcOffsets[0] = vk::Offset3D{0, 0, 0};
+			blit.srcOffsets[1] = vk::Offset3D{static_cast<int32_t>(width), static_cast<int32_t>(height), 1};
+			blit.dstSubresource = {.aspectMask = aspect, .mipLevel = level + 1, .baseArrayLayer = 0, .layerCount = 1};
+			blit.dstOffsets[0] = vk::Offset3D{0, 0, 0};
+			blit.dstOffsets[1] = vk::Offset3D{static_cast<int32_t>(nextWidth), static_cast<int32_t>(nextHeight), 1};
+
+			commandBuffer.blitImage(m_image, vk::ImageLayout::eTransferSrcOptimal,
+				m_image, vk::ImageLayout::eTransferDstOptimal, {blit}, vk::Filter::eLinear);
+
+			width  = nextWidth;
+			height = nextHeight;
+		}
+
+		// 0..n-2 现在是 TransferSrcOptimal,最后一层还是 TransferDstOptimal,分两次转到采样布局。
+		const uint32_t lastLevel = m_mipLevels - 1;
+
+		const vk::ImageMemoryBarrier sources{
+			.srcAccessMask = vk::AccessFlagBits::eTransferRead,
+			.dstAccessMask = vk::AccessFlagBits::eShaderRead,
+			.oldLayout = vk::ImageLayout::eTransferSrcOptimal,
+			.newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+			.srcQueueFamilyIndex = vk::QueueFamilyIgnored,
+			.dstQueueFamilyIndex = vk::QueueFamilyIgnored,
+			.image = m_image,
+			.subresourceRange = {.aspectMask = aspect, .baseMipLevel = 0, .levelCount = lastLevel,
+				.baseArrayLayer = 0, .layerCount = 1} };
+		commandBuffer.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+			vk::PipelineStageFlagBits::eFragmentShader, {}, {}, nullptr, sources);
+
+		const vk::ImageMemoryBarrier last{
+			.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+			.dstAccessMask = vk::AccessFlagBits::eShaderRead,
+			.oldLayout = vk::ImageLayout::eTransferDstOptimal,
+			.newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+			.srcQueueFamilyIndex = vk::QueueFamilyIgnored,
+			.dstQueueFamilyIndex = vk::QueueFamilyIgnored,
+			.image = m_image,
+			.subresourceRange = {.aspectMask = aspect, .baseMipLevel = lastLevel, .levelCount = 1,
+				.baseArrayLayer = 0, .layerCount = 1} };
+		commandBuffer.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+			vk::PipelineStageFlagBits::eFragmentShader, {}, {}, nullptr, last);
 	}
 }

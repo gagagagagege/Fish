@@ -36,6 +36,38 @@ namespace Fish {
 		// fence 建出来必须已经是 signaled,否则第一帧死等
 		vk::FenceCreateInfo fenceInfo{ .flags = vk::FenceCreateFlagBits::eSignaled };
 		m_inFlightFence = vk::raii::Fence(context->device, fenceInfo);
+
+		// queue family 报 0 位有效位时写进去的时间戳没有意义,干脆不建池。
+		// "有 timestampPeriod 但 validBits 为 0"的设备确实存在(D3D12 翻译层)。
+		const QueueFamilyIndices indices =
+			QueueFamilyIndices::findQueueFamilies(context->physicalDevice, context->surface);
+		const std::vector<vk::QueueFamilyProperties> families =
+			context->physicalDevice.getQueueFamilyProperties();
+		if (indices.graphicsFamily.has_value()) {
+			const uint32_t validBits = families[*indices.graphicsFamily].timestampValidBits;
+			const float period = context->physicalDevice.getProperties().limits.timestampPeriod;
+			if (validBits > 0 && period > 0.0f) {
+				m_timestampValidBits = validBits;
+				vk::QueryPoolCreateInfo queryInfo{
+					.queryType  = vk::QueryType::eTimestamp,
+					.queryCount = 2 };
+				m_timestampQueryPool = vk::raii::QueryPool(context->device, queryInfo);
+			}
+		}
+
+		// pipeline statistics 是可选 feature,设备创建时只在支持时才打开。
+		if (context->physicalDevice.getFeatures().pipelineStatisticsQuery) {
+			vk::QueryPoolCreateInfo statisticsInfo{
+				.queryType = vk::QueryType::ePipelineStatistics,
+				.queryCount = 1,
+				.pipelineStatistics =
+					vk::QueryPipelineStatisticFlagBits::eInputAssemblyVertices |
+					vk::QueryPipelineStatisticFlagBits::eInputAssemblyPrimitives |
+					vk::QueryPipelineStatisticFlagBits::eVertexShaderInvocations |
+					vk::QueryPipelineStatisticFlagBits::eFragmentShaderInvocations |
+					vk::QueryPipelineStatisticFlagBits::eComputeShaderInvocations };
+			m_statisticsQueryPool = vk::raii::QueryPool(context->device, statisticsInfo);
+		}
 	}
 
 	void FrameData::CreateUbo(uint32_t capacity)

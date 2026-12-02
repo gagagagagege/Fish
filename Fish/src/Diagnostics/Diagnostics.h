@@ -1,0 +1,16 @@
+#pragma once
+
+#include "Diagnostics/BuildInfo.h"
+#include "Diagnostics/Capture.h"
+#include "Diagnostics/Coverage.h"
+#include "Diagnostics/CoveragePoints.h"
+#include "Diagnostics/DiagnosticsTypes.h"
+#include "Diagnostics/FrameStats.h"
+#include "Diagnostics/ImageDiff.h"
+#include "Diagnostics/JsonWriter.h"
+#include "Diagnostics/LifecycleLog.h"
+#include "Diagnostics/MemoryTracker.h"
+#include "Diagnostics/Profiler.h"
+#include "Diagnostics/ScopedTimer.h"
+#include "Diagnostics/Session.h"
+#include "Diagnostics/ValidationLog.h"

@@ -43,11 +43,17 @@ namespace Fish {
 		static Ref<VertexBuffer> CreateVertexBuffer(const void* data, size_t size, uint32_t stride);
 		static Ref<IndexBuffer>  CreateIndexBuffer(const uint32_t* indices, uint32_t count);
 
-		static Ref<Texture2D>    CreateTexture2D(const std::string& path);
+		// 两个 mip 参数的语义和 texture::loadFromFile 一致。
+		static Ref<Texture2D>    CreateTexture2D(const std::string& path,
+			bool generateMipmaps = false, uint32_t mipLevels = 1);
 
 		static void SetClearColor(const glm::vec4& color);
 
 		static void DrawFrame();
+
+		// 诊断会话的开始。End 不在这里:它要在后端销毁之后跑,由 Application 直接调
+		// Diagnostics::Session::End。
+		static void BeginDiagnosticsSession(const std::string& sceneName);
 
 		static void NotifyWindowResized();
 

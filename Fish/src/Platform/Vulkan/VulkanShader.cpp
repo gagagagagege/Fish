@@ -3,6 +3,9 @@
 #include "VulkanContext.h"
 #include "VulkanDescriptorAllocator.h"
 
+#include "Diagnostics/ScopedTimer.h"
+#include "Diagnostics/Session.h"
+
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
@@ -41,6 +44,8 @@ namespace Fish {
 		const std::string& name, const std::string& path)
 		: m_name(name)
 	{
+		Diagnostics::ScopedTimer timer(
+			Diagnostics::Session::Get().MutableStartupStats().shaderLoadNs);
 		const std::vector<char> code = readFile(path);
 		if (code.empty())
 			throw std::runtime_error("VulkanShader: 读不到 " + path);

@@ -1,5 +1,7 @@
 #include "VulkanDescriptorAllocator.h"
 
+#include "Diagnostics/MemoryTracker.h"
+
 #include <algorithm>
 #include <stdexcept>
 #include <string>
@@ -241,6 +243,7 @@ namespace Fish {
 			.poolSizeCount = static_cast<uint32_t>(poolSizes.size()),
 			.pPoolSizes = poolSizes.data() };
 		m_pools[PoolIndex(set)] = vk::raii::DescriptorPool(m_context->device, poolInfo);
+		m_poolMaxSets[PoolIndex(set)] = maxSets;
 	}
 
 	vk::raii::DescriptorSet DescriptorAllocator::allocateSet(uint32_t set)
@@ -265,7 +268,21 @@ namespace Fish {
 													   .descriptorSetCount = 1,
 													   .pSetLayouts = layouts.data() };
 
-		return std::move(m_context->device.allocateDescriptorSets(allocInfo).front());
+		auto sets = m_context->device.allocateDescriptorSets(allocInfo);
+		m_allocatedSets[poolIndex]++;
+		RecordPoolUsage();
+		return std::move(sets.front());
+	}
+
+	void DescriptorAllocator::RecordPoolUsage() const
+	{
+		uint32_t used = 0;
+		uint32_t capacity = 0;
+		for (size_t i = 0; i < m_allocatedSets.size(); ++i) {
+			used += m_allocatedSets[i];
+			capacity += m_poolMaxSets[i];
+		}
+		Diagnostics::MemoryTracker::Get().RecordDescriptorPool(used, capacity);
 	}
 
 	void DescriptorAllocator::writeUniformBuffer(vk::raii::DescriptorSet& set, uint32_t binding,

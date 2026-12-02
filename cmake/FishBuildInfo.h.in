@@ -1,0 +1,8 @@
+#pragma once
+
+// CMake configure 时生成。commit / dirty 是 configure 时刻的状态,
+// 跑了 cmake 之后又改代码不会自动更新。
+#define FS_BUILD_GIT_COMMIT "@FS_GIT_COMMIT@"
+#define FS_BUILD_GIT_DIRTY @FS_GIT_DIRTY@
+#define FS_BUILD_COMPILER "@FS_BUILD_COMPILER@"
+#define FS_BUILD_TIMESTAMP "@FS_BUILD_TIMESTAMP@"

@@ -1,5 +1,7 @@
 #include "VulkanValidationLayers.h"
 
+#include "Diagnostics/ValidationLog.h"
+
 #include <iostream>
 #include <stdexcept>
 #include <cstring>
@@ -63,7 +65,24 @@ namespace Fish {
 
     VKAPI_ATTR vk::Bool32 VKAPI_CALL debugCallback(vk::DebugUtilsMessageSeverityFlagBitsEXT messageSeverity, vk::DebugUtilsMessageTypeFlagsEXT messageType, const vk::DebugUtilsMessengerCallbackDataEXT* pCallbackData, void* pUserData)
     {
+        if (pCallbackData == nullptr)
+            return vk::False;
+
         std::cerr << "validation layer: " << pCallbackData->pMessage << std::endl;
+
+        // 回调只负责把消息交给聚合器,按 VUID 去重和计数在 ValidationLog 里做。
+        Diagnostics::ValidationSeverity severity = Diagnostics::ValidationSeverity::Info;
+        if (messageSeverity & vk::DebugUtilsMessageSeverityFlagBitsEXT::eError)
+            severity = Diagnostics::ValidationSeverity::Error;
+        else if (messageSeverity & vk::DebugUtilsMessageSeverityFlagBitsEXT::eWarning)
+            severity = Diagnostics::ValidationSeverity::Warning;
+        else if (messageSeverity & vk::DebugUtilsMessageSeverityFlagBitsEXT::eInfo)
+            severity = Diagnostics::ValidationSeverity::Info;
+        else
+            severity = Diagnostics::ValidationSeverity::Verbose;
+
+        Diagnostics::ValidationLog::Get().OnMessage(severity,
+            pCallbackData->pMessageIdName, pCallbackData->messageIdNumber, pCallbackData->pMessage);
 
         return vk::False;
     }

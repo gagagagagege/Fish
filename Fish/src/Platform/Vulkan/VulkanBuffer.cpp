@@ -2,6 +2,8 @@
 #include "VulkanCommandPool.h"
 #include "VulkanContext.h"
 
+#include "Diagnostics/MemoryTracker.h"
+
 #include <array>
 #include <cstddef>
 #include <cstring>
@@ -24,6 +26,27 @@ namespace Fish {
 
 		m_memory = vk::raii::DeviceMemory(m_context->device, allocInfo);
 		m_buffer.bindMemory(m_memory, 0);
+
+		m_allocationSize = memRequirements.size;
+		m_memoryTypeIndex = allocInfo.memoryTypeIndex;
+		Diagnostics::MemoryTracker::Get().OnAllocate(
+			static_cast<uint64_t>(m_allocationSize), Diagnostics::MemoryKind::Buffer, m_memoryTypeIndex);
+	}
+
+	Buffer::~Buffer()
+	{
+		unmap();
+		ReleaseMemoryAccounting();
+	}
+
+	void Buffer::ReleaseMemoryAccounting()
+	{
+		if (m_allocationSize == 0)
+			return;
+
+		Diagnostics::MemoryTracker::Get().OnFree(
+			static_cast<uint64_t>(m_allocationSize), Diagnostics::MemoryKind::Buffer, m_memoryTypeIndex);
+		m_allocationSize = 0;
 	}
 
 	void Buffer::copyBuffer(const vk::raii::Buffer& srcBuffer, CommandPool& transientPool)

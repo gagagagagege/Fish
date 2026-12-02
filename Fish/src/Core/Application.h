@@ -28,7 +28,8 @@ namespace Fish {
 
 	private:
 		bool m_Running = true;
-		bool m_minimized = false;
+		// 只给诊断事件用:区分"最小化"和"普通 resize"。
+		bool m_WindowMinimized = false;
 		std::unique_ptr<Window> m_Window;
 		// 原来没初始化。ImGui 层暂时不建(见 Application.cpp 的 OPENGL 遗留),
 		// run() 里靠判空跳过。

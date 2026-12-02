@@ -74,6 +74,7 @@ namespace Fish {
 		void     BuildPool(uint32_t set, uint32_t maxSets);
 		uint32_t DescriptorCount(const ReflectedDescriptorBindings::Binding& binding);
 		uint32_t ComputeTableSize(vk::DescriptorType type);
+		void     RecordPoolUsage() const;
 
 		// 哪些 set 走 updateAfterBind 那一套。shader 里表达不了这个 ——
 		// SPIR-V 只有 binding 号,没有"这个 binding 可以绑定后再改"。
@@ -82,6 +83,8 @@ namespace Fish {
 
 		std::vector<vk::raii::DescriptorSetLayout> m_layouts;
 		std::array<vk::raii::DescriptorPool, 2>    m_pools{ nullptr, nullptr };
+		std::array<uint32_t, 2>                    m_poolMaxSets{};
+		std::array<uint32_t, 2>                    m_allocatedSets{};
 		VulkanContext* m_context = nullptr;
 
 		// 0 表示还没算过。算一次就够 —— 设备在进程生命周期里不会换。

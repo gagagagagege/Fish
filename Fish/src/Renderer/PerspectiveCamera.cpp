@@ -1,5 +1,6 @@
 #include"fspch.h"
 #include"PerspectiveCamera.h"
+#include "Diagnostics/CoveragePoints.h"
 #include <glm/gtc/matrix_transform.hpp>
 #include <cmath>
 
@@ -47,6 +48,7 @@ namespace Fish {
 
 	void PerspectiveCamera::SetProjection(float fovy, float aspect, float zNear, float zFar)
 	{
+		Diagnostics::CoveragePoints::CameraPerspectiveInput.Hit();
 		m_ProjectionMatrix = glm::perspective(glm::radians(fovy), aspect, zNear, zFar);
 		m_ViewProjectionMatrix = k_FlipY * m_ProjectionMatrix * m_ViewMatrix;
 	}

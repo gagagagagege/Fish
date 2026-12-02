@@ -155,11 +155,16 @@ namespace Fish {
             throw std::runtime_error("Could not find a queue for graphics and present -> terminating");
         }
 
+        // pipeline statistics 是可选 feature,不支持时不能请求,否则设备创建失败。
+        const bool pipelineStatisticsSupported =
+            physicalDevice.getFeatures().pipelineStatisticsQuery;
+
         // query for Vulkan 1.3 features
         vk::StructureChain<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan13Features,
             vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT, vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT,
             vk::PhysicalDeviceDescriptorIndexingFeatures> featureChain = {
-            {.features = {.samplerAnisotropy = true}},                   // vk::PhysicalDeviceFeatures2
+            {.features = {.samplerAnisotropy = true,
+                          .pipelineStatisticsQuery = pipelineStatisticsSupported}}, // vk::PhysicalDeviceFeatures2
             {.synchronization2 = true, .dynamicRendering = true},        // vk::PhysicalDeviceVulkan13Features
             {.extendedDynamicState = true},                              // vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT
             {.extendedDynamicState3PolygonMode = true},                  // vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT

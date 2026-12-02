@@ -8,6 +8,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace Fish {
@@ -76,6 +77,9 @@ namespace Fish {
 			(void)cameraVPs;
 			(void)passCameras;
 		}
+
+		// 诊断采集。空实现给待删的 OpenGLRendererAPI 用 —— 它没有设备/交换链的概念。
+		virtual void BeginDiagnosticsSession(const std::string& sceneName) { (void)sceneName; }
 
 		// 批处理那条路的提交口。和 Submit 一样只入队 —— 攒进后端持有的某个批里,
 		// 真正的绘制在 DrawFrame 的批处理段。非纯虚,理由同 DrawFrame:

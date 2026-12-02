@@ -1,5 +1,9 @@
 #include "VulkanPipelineCache.h"
 
+#include "Diagnostics/Profiler.h"
+#include "Diagnostics/ScopedTimer.h"
+#include "Diagnostics/Session.h"
+
 #include <string>
 
 namespace Fish {
@@ -90,10 +94,15 @@ namespace Fish {
 	vk::raii::Pipeline& PipelineCache::GetOrCreate(const PipelineDesc& desc,
 		const ReflectedVertexInput& reflectedVertexInput)
 	{
-		auto existing = m_pipelines.find(desc);
-		if (existing != m_pipelines.end())
-			return existing->second;
+		FS_PROFILE_SCOPE("PipelineCache::GetOrCreate");
 
+		auto existing = m_pipelines.find(desc);
+		if (existing != m_pipelines.end()) {
+			++Diagnostics::Session::Get().MutableStartupStats().pipelineCacheHits;
+			return existing->second;
+		}
+
+		const uint64_t createStartNs = Diagnostics::NowNs();
 		const VulkanVertexInput vertexInput = BuildVertexInput(reflectedVertexInput, desc.vertexStride);
 
 		// 深度-only 的管线(阴影 pass)没有颜色附件。colorFormat 用 eUndefined
@@ -200,6 +209,11 @@ namespace Fish {
 
 		// 最后一个参数是驱动级持久化缓存,和这个类的内存缓存是两回事。
 		vk::raii::Pipeline pipeline(m_context->device, nullptr, pipelineInfo);
+
+		Diagnostics::StartupStats& startup = Diagnostics::Session::Get().MutableStartupStats();
+		startup.pipelineCreateNs += Diagnostics::NowNs() - createStartNs;
+		++startup.pipelineCacheMisses;
+		++startup.pipelineCount;
 
 		auto inserted = m_pipelines.emplace(desc, std::move(pipeline));
 		return inserted.first->second;

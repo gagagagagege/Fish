@@ -84,6 +84,22 @@ namespace Fish {
 
 		void ResetObjects() { m_objectCount = 0; }
 
+		// GPU timestamp:每槽两个查询(帧首 / 帧尾)。设备或队列族不支持时池是空句柄,
+		// 调用方看 HasTimestamps() 决定要不要录 writeTimestamp。
+		bool HasTimestamps() const { return *m_timestampQueryPool != nullptr; }
+		vk::raii::QueryPool& timestampQueryPool() { return m_timestampQueryPool; }
+		uint32_t TimestampValidBits() const { return m_timestampValidBits; }
+
+		// 上一轮写进去的结果是否还没读。只有等过 fence 之后才允许读。
+		bool TimestampPending() const { return m_timestampPending; }
+		void SetTimestampPending(bool pending) { m_timestampPending = pending; }
+
+		// pipeline statistics:一次查询带回五个计数,顺序由创建时的 flag 决定。
+		bool HasStatistics() const { return *m_statisticsQueryPool != nullptr; }
+		vk::raii::QueryPool& statisticsQueryPool() { return m_statisticsQueryPool; }
+		bool StatisticsPending() const { return m_statisticsPending; }
+		void SetStatisticsPending(bool pending) { m_statisticsPending = pending; }
+
 		uint32_t PushObjectUbo(const glm::mat4& model, const glm::vec4& color,
 			uint32_t texId, uint32_t samplerId);
 
@@ -100,6 +116,11 @@ namespace Fish {
 		vk::raii::CommandBuffer m_commandBuffer = nullptr;
 		vk::raii::Semaphore     m_presentCompleteSemaphore = nullptr;
 		vk::raii::Fence         m_inFlightFence = nullptr;
+		vk::raii::QueryPool     m_timestampQueryPool = nullptr;
+		uint32_t                m_timestampValidBits = 0;
+		bool                    m_timestampPending = false;
+		vk::raii::QueryPool     m_statisticsQueryPool = nullptr;
+		bool                    m_statisticsPending = false;
 
 		VulkanContext* m_context = nullptr;
 
