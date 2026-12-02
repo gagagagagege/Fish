@@ -38,8 +38,12 @@ namespace Fish {
 		virtual void WaitIdle() override;
 		virtual void DrawFrame(const std::vector<Instance>& items, const Light& light,
 			const std::vector<glm::mat4>& cameraVPs,
-			const std::array<CameraId, k_RenderPassCount>& passCameras) override;
+			const std::array<CameraId, k_RenderPassCount>& passCameras,
+			const std::array<ShadowCascadeCamera, 3>& shadowCascades,
+			const std::array<std::vector<uint32_t>, 3>& shadowLists) override;
 		virtual void SubmitBatch(const DrawBatch& batch) override;
+
+		bool GetMeshBounds(MeshId id, glm::vec3& outMin, glm::vec3& outMax) const override;
 
 		// 建 manifest、开 Session,并把设备/交换链信息填进去。
 		// 必须在 device / swapchain 建好之后调;场景规模在析构时补,由 Session 重写 manifest。
@@ -158,11 +162,12 @@ namespace Fish {
 		std::vector<uint32_t>       m_FreeImageSlots;
 		std::vector<uint32_t>       m_FreeSamplerSlots;
 
-		// 阴影图不随交换链重建。格式 D32 只有深度 aspect,barrier 不用带 stencil。
-		void              CreateShadowResources();
-		Image             m_ShadowImage;
-		vk::raii::Sampler m_ShadowSampler = nullptr;
-		Ref<Shader>       m_ShadowShader;
+		// 三张级联阴影图不随交换链重建。格式 D32 只有深度 aspect,barrier 不用带 stencil。
+		void                     CreateShadowResources();
+		std::array<Image, 3>     m_ShadowImages;
+		vk::raii::Sampler        m_ShadowSamplerNearest = nullptr;
+		vk::raii::Sampler        m_ShadowSamplerLinear  = nullptr;
+		Ref<Shader>              m_ShadowShader;
 
 		// 已开始的帧数。只在等过当前帧槽的 fence 之后自增。
 		uint64_t m_FrameNumber = 0;

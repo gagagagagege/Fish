@@ -4,6 +4,8 @@
 #include "Instance.h"
 #include "DrawBatch.h"
 #include "Light.h"
+#include "Camera.h"
+#include "ShadowCascadeCamera.h"
 
 #include <array>
 #include <cstddef>
@@ -55,6 +57,27 @@ namespace Fish {
 		// Application 不该知道是 Vulkan。空实现给待删的 OpenGLRendererAPI 用。
 		virtual void WaitIdle() {}
 
+		// mesh 的局部空间 AABB。剔除在基类里做,但 mesh 表在后端 —— 由后端覆盖。
+		// 返回 false 时剔除按"可见"处理。
+		virtual bool GetMeshBounds(MeshId id, glm::vec3& outMin, glm::vec3& outMax) const
+		{
+			(void)id;
+			(void)outMin;
+			(void)outMax;
+			return false;
+		}
+
+		// 分界是 near/split0/split1/far 四个值。分辨率在这条路线里写死 2048/1024/512。
+		// 放在基类是因为它只依赖 Camera 和数学,和后端无关。
+		std::array<ShadowCascadeCamera, 3> FitShadowCascades(
+			const Camera& mainCamera, const glm::vec3& lightDirection, const glm::vec4& splits) const;
+
+		// 每个投影实例的 AABB 对三档光锥，输出三份实例下标列表。
+		void CullShadowCasters(
+			const std::vector<Instance>& items,
+			const std::array<ShadowCascadeCamera, 3>& cascades,
+			std::array<std::vector<uint32_t>, 3>& outLists) const;
+
 		// 一帧的全部:acquire -> 录 -> submit -> present。Clear() 没有单独的调用 ——
 		// 动态渲染下清屏是 beginRendering 的 clearValue,用 SetClearColor 的值。
 		//
@@ -67,15 +90,21 @@ namespace Fish {
 		//
 		// light 是全局方向光,跨帧保留;它不是 Instance 的属性,所以走参数而不是塞进 items。
 		//
+		// shadowCascades / shadowLists 是每帧拟合和剔除的结果，后端据此录三个阴影 pass。
+		//
 		// 非纯虚是为了待删的 OpenGLRendererAPI 还能实例化。
 		virtual void DrawFrame(const std::vector<Instance>& items, const Light& light,
 			const std::vector<glm::mat4>& cameraVPs,
-			const std::array<CameraId, k_RenderPassCount>& passCameras)
+			const std::array<CameraId, k_RenderPassCount>& passCameras,
+			const std::array<ShadowCascadeCamera, 3>& shadowCascades,
+			const std::array<std::vector<uint32_t>, 3>& shadowLists)
 		{
 			(void)items;
 			(void)light;
 			(void)cameraVPs;
 			(void)passCameras;
+			(void)shadowCascades;
+			(void)shadowLists;
 		}
 
 		// 诊断采集。空实现给待删的 OpenGLRendererAPI 用 —— 它没有设备/交换链的概念。

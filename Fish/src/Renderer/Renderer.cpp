@@ -71,6 +71,11 @@ namespace Fish {
 		s_SceneData->CurrentLight = light;
 	}
 
+	void Renderer::SetShadowSplits(const glm::vec4& splits)
+	{
+		s_SceneData->ShadowSplits = splits;
+	}
+
 	void Renderer::EndScene()
 	{}
 
@@ -99,8 +104,20 @@ namespace Fish {
 		for (const Camera* camera : s_SceneData->Cameras)
 			cameraVPs.push_back(camera->GetViewProjectionMatrix());
 
+		std::array<ShadowCascadeCamera, 3>   shadowCascades{};
+		std::array<std::vector<uint32_t>, 3> shadowLists;
+
+		const CameraId mainCameraId =
+			s_SceneData->PassCameras[static_cast<size_t>(RenderPass::Main)];
+		if (mainCameraId != k_InvalidCameraId && mainCameraId < s_SceneData->Cameras.size()) {
+			const Camera& mainCamera = *s_SceneData->Cameras[mainCameraId];
+			shadowCascades = s_RendererAPI->FitShadowCascades(
+				mainCamera, s_SceneData->CurrentLight.direction, s_SceneData->ShadowSplits);
+			s_RendererAPI->CullShadowCasters(s_DrawQueue, shadowCascades, shadowLists);
+		}
+
 		s_RendererAPI->DrawFrame(s_DrawQueue, s_SceneData->CurrentLight,
-			cameraVPs, s_SceneData->PassCameras);
+			cameraVPs, s_SceneData->PassCameras, shadowCascades, shadowLists);
 		s_DrawQueue.clear();
 	}
 

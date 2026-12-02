@@ -5,9 +5,8 @@
 #include <glm/gtc/matrix_transform.hpp>
 
 namespace {
-	// 光和阴影相机必须同向。
+	// 光方向。级联相机由渲染器内部按主相机拟合,这里不再建阴影相机。
 	const glm::vec3 k_LightDirection = glm::normalize(glm::vec3(0.4f, -1.0f, -0.6f));
-	const glm::vec3 k_ShadowTarget   = glm::vec3(0.0f, -1.5f, -5.0f);
 
 	// 透视相机的默认位姿在 (0,0,3) 看向 -z,所以场景放在 -z 方向。
 	const glm::vec3 k_GroundCenter = glm::vec3(0.0f, -2.0f, -6.0f);
@@ -15,9 +14,7 @@ namespace {
 
 Layer3D::Layer3D()
 	: Layer("3dLayer"),
-	  m_CameraController(1280.0f / 720.0f),
-	  m_ShadowCamera(k_ShadowTarget - k_LightDirection * 12.0f, k_ShadowTarget,
-	                 glm::vec3(0.0f, 1.0f, 0.0f), 8.0f, 0.1f, 40.0f)
+	  m_CameraController(1280.0f / 720.0f)
 {
 	const std::string shaderDir = "Fish/src/Platform/Vulkan/shaders/";
 	m_LitShader = Fish::Renderer::CreateShader("Lit", shaderDir + "lit.spv");
@@ -38,10 +35,9 @@ Layer3D::Layer3D()
 	m_GroundMesh = Fish::Renderer::CreateMesh(groundVertices, 4, groundIndices, 6);
 
 	// 相机只登记一次;控制器每帧改的是 Camera 对象本身。
-	m_MainCameraId   = Fish::Renderer::AddCamera(m_CameraController.GetCamera());
-	m_ShadowCameraId = Fish::Renderer::AddCamera(m_ShadowCamera);
+	// 级联拟合在渲染器内部完成,应用层只给主相机。
+	m_MainCameraId = Fish::Renderer::AddCamera(m_CameraController.GetCamera());
 	Fish::Renderer::SetPassCamera(Fish::RenderPass::Main, m_MainCameraId);
-	Fish::Renderer::SetPassCamera(Fish::RenderPass::Shadow, m_ShadowCameraId);
 	Fish::Renderer::SetLight({ .direction = k_LightDirection });
 }
 
@@ -74,10 +70,11 @@ void Layer3D::OnUpdate(Fish::Timestep ts)
 		float     yawDegrees;
 	};
 
+	// y = 地面高度 + 半个边长,不同缩放的 cube 才都真正坐在地面上。
 	const CubePlacement placements[] = {
-		{ {  0.0f, -1.5f, -4.0f }, 1.0f,  20.0f },
-		{ {  2.2f, -1.5f, -6.0f }, 1.4f,  45.0f },
-		{ { -2.0f, -1.5f, -5.0f }, 0.8f, -15.0f },
+		{ {  0.0f, k_GroundCenter.y + 0.5f * 1.0f, -4.0f }, 1.0f,  20.0f },
+		{ {  2.2f, k_GroundCenter.y + 0.5f * 1.4f, -6.0f }, 1.4f,  45.0f },
+		{ { -2.0f, k_GroundCenter.y + 0.5f * 0.8f, -5.0f }, 0.8f, -15.0f },
 	};
 
 	for (const CubePlacement& placement : placements) {

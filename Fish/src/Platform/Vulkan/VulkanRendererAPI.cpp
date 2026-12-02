@@ -47,8 +47,6 @@ namespace Fish {
 		constexpr uint32_t k_InitialMeshVertices = 65536;
 		constexpr uint32_t k_InitialMeshIndices  = 131072;
 
-		constexpr uint32_t k_ShadowMapSize = 2048;
-
 		glm::mat4 ResolvePassVP(const std::vector<glm::mat4>& cameraVPs,
 			const std::array<CameraId, k_RenderPassCount>& passCameras, RenderPass pass)
 		{
@@ -242,32 +240,49 @@ namespace Fish {
 
 	void VulkanRendererAPI::CreateShadowResources()
 	{
-		m_ShadowImage = Image(ShadowMapDesc{
-			.extent     = ImageExtent{ k_ShadowMapSize, k_ShadowMapSize },
-			.format     = ShadowFormat::D32_SFLOAT,
-			.layerCount = 1 }, m_DeviceContext.get());
+		for (uint32_t i = 0; i < k_ShadowCascadeCount; ++i) {
+			const uint32_t size = k_ShadowCascadeResolutions[i];
+			m_ShadowImages[i] = Image(ShadowMapDesc{
+				.extent     = ImageExtent{ size, size },
+				.format     = ShadowFormat::D32_SFLOAT,
+				.layerCount = 1 }, m_DeviceContext.get());
+		}
 
-		// 比较采样器:硬件做 ref <= stored 的比较。D32 的线性过滤支持要看设备,
-		// 先按最近邻走;要做 PCF 再查 sampledImageLinearFilter 换 eLinear。
-		const vk::SamplerCreateInfo samplerInfo{
-			.magFilter               = vk::Filter::eNearest,
-			.minFilter               = vk::Filter::eNearest,
-			.mipmapMode              = vk::SamplerMipmapMode::eNearest,
-			.addressModeU            = vk::SamplerAddressMode::eClampToBorder,
-			.addressModeV            = vk::SamplerAddressMode::eClampToBorder,
-			.addressModeW            = vk::SamplerAddressMode::eClampToBorder,
-			.mipLodBias              = 0.0f,
-			.anisotropyEnable        = vk::False,
-			.maxAnisotropy           = 1.0f,
-			.compareEnable           = vk::True,
-			.compareOp               = vk::CompareOp::eLessOrEqual,
-			.minLod                  = 0.0f,
-			.maxLod                  = 0.0f,
-			// 视锥外的坐标当"没被遮挡",否则视锥边缘会拉出一条黑边。
-			.borderColor             = vk::BorderColor::eFloatOpaqueWhite,
-			.unnormalizedCoordinates = vk::False
+		// 比较采样器:硬件做 ref <= stored。nearest 给近档,linear 给中远档。
+		const auto createSampler = [&](vk::Filter filter) {
+			const vk::SamplerCreateInfo samplerInfo{
+				.magFilter               = filter,
+				.minFilter               = filter,
+				.mipmapMode              = vk::SamplerMipmapMode::eNearest,
+				.addressModeU            = vk::SamplerAddressMode::eClampToBorder,
+				.addressModeV            = vk::SamplerAddressMode::eClampToBorder,
+				.addressModeW            = vk::SamplerAddressMode::eClampToBorder,
+				.mipLodBias              = 0.0f,
+				.anisotropyEnable        = vk::False,
+				.maxAnisotropy           = 1.0f,
+				.compareEnable           = vk::True,
+				.compareOp               = vk::CompareOp::eLessOrEqual,
+				.minLod                  = 0.0f,
+				.maxLod                  = 0.0f,
+				// 视锥外的坐标当"没被遮挡",否则视锥边缘会拉出一条黑边。
+				.borderColor             = vk::BorderColor::eFloatOpaqueWhite,
+				.unnormalizedCoordinates = vk::False
+			};
+			return vk::raii::Sampler(m_DeviceContext->device, samplerInfo);
 		};
-		m_ShadowSampler = vk::raii::Sampler(m_DeviceContext->device, samplerInfo);
+
+		m_ShadowSamplerNearest = createSampler(vk::Filter::eNearest);
+
+		// D32 的线性过滤是可选特性。不支持时 linear 档退回 nearest,
+		// 中档的 4 次 tap 就变成 4 个最近邻采样,画面略硬但不会撞验证层。
+		const vk::FormatProperties formatProps =
+			m_DeviceContext->physicalDevice.getFormatProperties(vk::Format::eD32Sfloat);
+		const bool linearSupported =
+			(formatProps.optimalTilingFeatures & vk::FormatFeatureFlagBits::eSampledImageFilterLinear) !=
+			vk::FormatFeatureFlags{};
+		if (!linearSupported)
+			FS_CORE_WARN("D32_SFLOAT 不支持线性过滤,PCF 的 linear 档退回 nearest");
+		m_ShadowSamplerLinear = createSampler(linearSupported ? vk::Filter::eLinear : vk::Filter::eNearest);
 	}
 
 	// 发号优先用回收回来的,没有才往上加。两个表各管各的。
@@ -538,6 +553,15 @@ namespace Fish {
 		return static_cast<MeshId>(m_Meshes.size() - 1);
 	}
 
+	bool VulkanRendererAPI::GetMeshBounds(MeshId id, glm::vec3& outMin, glm::vec3& outMax) const
+	{
+		if (id >= m_Meshes.size())
+			return false;
+		outMin = m_Meshes[id].aabbMin;
+		outMax = m_Meshes[id].aabbMax;
+		return true;
+	}
+
 	void VulkanRendererAPI::ReclaimBuffers()
 	{
 		while (!m_DeferredBuffers.empty()) {
@@ -564,16 +588,24 @@ namespace Fish {
 		m_DescriptorAllocator.writeSamplers(m_TextureTableSet,
 			k_TextureSamplerBinding, 0, m_SamplerInfos);
 
-		// 阴影图是全局单张,不走发号。主 pass 只在它处于 ShaderReadOnly 时采样。
-		FS_CORE_ASSERT(m_ShadowSampler != nullptr, "阴影资源还没建");
-		const vk::DescriptorImageInfo shadowImageInfo{
-			.imageView   = *m_ShadowImage.getView(),
-			.imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal };
-		const vk::DescriptorImageInfo shadowSamplerInfo{ .sampler = *m_ShadowSampler };
+		// 三张级联图不走发号。主 pass 只在它们处于 ShaderReadOnly 时采样。
+		FS_CORE_ASSERT(m_ShadowSamplerNearest != nullptr && m_ShadowSamplerLinear != nullptr,
+			"阴影资源还没建");
+		std::vector<vk::DescriptorImageInfo> shadowImageInfos;
+		shadowImageInfos.reserve(m_ShadowImages.size());
+		for (Image& image : m_ShadowImages) {
+			shadowImageInfos.push_back(vk::DescriptorImageInfo{
+				.imageView   = *image.getView(),
+				.imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal });
+		}
 		m_DescriptorAllocator.writeSampledImages(m_TextureTableSet,
-			k_ShadowImageBinding, 0, { shadowImageInfo });
+			k_ShadowImageBinding, 0, shadowImageInfos);
 		m_DescriptorAllocator.writeSamplers(m_TextureTableSet,
-			k_ShadowSamplerBinding, 0, { shadowSamplerInfo });
+			k_ShadowSamplerBinding, 0,
+			{ vk::DescriptorImageInfo{ .sampler = *m_ShadowSamplerNearest } });
+		m_DescriptorAllocator.writeSamplers(m_TextureTableSet,
+			k_ShadowSamplerLinearBinding, 0,
+			{ vk::DescriptorImageInfo{ .sampler = *m_ShadowSamplerLinear } });
 	}
 
 	// 管线缓存、贴图 set 缓存和每个帧槽的描述符集都推迟到这里 —— 它们都依赖
@@ -755,7 +787,9 @@ namespace Fish {
 	//TODO: item循环里的dynamic_cast
 	void VulkanRendererAPI::DrawFrame(const std::vector<Instance>& items, const Light& light,
 		const std::vector<glm::mat4>& cameraVPs,
-		const std::array<CameraId, k_RenderPassCount>& passCameras)
+		const std::array<CameraId, k_RenderPassCount>& passCameras,
+		const std::array<ShadowCascadeCamera, 3>& shadowCascades,
+		const std::array<std::vector<uint32_t>, 3>& shadowLists)
 	{
 		FS_PROFILE_SCOPE("VulkanRendererAPI::DrawFrame");
 		using namespace Diagnostics;
@@ -775,8 +809,7 @@ namespace Fish {
 
 		EnsureRenderState();
 
-		const glm::mat4 mainVP   = ResolvePassVP(cameraVPs, passCameras, RenderPass::Main);
-		const glm::mat4 shadowVP = ResolvePassVP(cameraVPs, passCameras, RenderPass::Shadow);
+		const glm::mat4 mainVP = ResolvePassVP(cameraVPs, passCameras, RenderPass::Main);
 
 		m_LastScene.hasCameraVP = true;
 		for (int column = 0; column < 4; ++column)
@@ -916,43 +949,53 @@ namespace Fish {
 		// 这个帧槽的 fence,GPU 不再读它那块 UBO 了。
 		frame.ResetObjects();
 
-		// ---- 阴影 pass:从光源看一遍,只写深度 ----
+		// 每帧的相机/级联 UBO。必须在这个帧槽的 fence 等过之后写。
+		MainCameraUbo mainCameraUbo{};
+		mainCameraUbo.viewProj = mainVP;
+
+		LightCascadeUbo lightCascadeUbo{};
+		for (uint32_t i = 0; i < 3; ++i) {
+			lightCascadeUbo.cascadeVP[i]   = shadowCascades[i].GetViewProjection();
+			lightCascadeUbo.texelSizes[i]  = shadowCascades[i].GetTexelSize();
+			lightCascadeUbo.invResolutions[i] =
+				1.0f / static_cast<float>(shadowCascades[i].GetResolution());
+		}
+		lightCascadeUbo.splits = glm::vec4(
+			shadowCascades[0].GetNearSplit(), shadowCascades[0].GetFarSplit(),
+			shadowCascades[1].GetFarSplit(), shadowCascades[2].GetFarSplit());
+		lightCascadeUbo.lightDirection = glm::vec4(glm::normalize(light.direction), 0.0f);
+		lightCascadeUbo.lightColor     = glm::vec4(light.color, 1.0f);
+		lightCascadeUbo.ambientColor   = glm::vec4(light.ambient, 1.0f);
+		frame.UpdateShadowUbos(mainCameraUbo, lightCascadeUbo);
+
+		// set 2 两个 binding 都是 dynamic,按 binding 顺序给两个 offset。
+		{
+			const uint32_t offsets[2] = { 0, 0 };
+			commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
+				m_PipelineCache->layout(), k_ShadowUboSet, *frame.shadowUboSet(), offsets);
+			counters.descriptorSetBinds++;
+		}
+
+		// ---- 阴影 pass:三个级联,各自一张深度图 ----
 		{
 			auto shadowShader = std::dynamic_pointer_cast<VulkanShader>(m_ShadowShader);
 			FS_CORE_ASSERT(shadowShader, "阴影 shader 不是 Vulkan 的");
 
-			// oldLayout 用 Undefined:上一轮结束在 ShaderReadOnly,但内容反正要清,
-			// 不需要跨帧记布局。
-			transitionSwapImage(commandBuffer, *m_ShadowImage.getHandle(),
-				vk::ImageLayout::eUndefined, vk::ImageLayout::eDepthAttachmentOptimal,
-				vk::AccessFlagBits::eNone, vk::AccessFlagBits::eDepthStencilAttachmentWrite,
-				vk::PipelineStageFlagBits::eTopOfPipe,
-				vk::PipelineStageFlagBits::eEarlyFragmentTests | vk::PipelineStageFlagBits::eLateFragmentTests,
-				vk::ImageAspectFlagBits::eDepth);
+			constexpr const char* kShadowPassNames[3] = { "ShadowPass0", "ShadowPass1", "ShadowPass2" };
 
-			vk::RenderingAttachmentInfo shadowDepth{};
-			shadowDepth.imageView = *m_ShadowImage.getView();
-			shadowDepth.imageLayout = vk::ImageLayout::eDepthAttachmentOptimal;
-			shadowDepth.loadOp = vk::AttachmentLoadOp::eClear;
-			shadowDepth.storeOp = vk::AttachmentStoreOp::eStore;
-			shadowDepth.clearValue = vk::ClearDepthStencilValue(1.0f, 0);
-
-			vk::RenderingInfo shadowRendering{};
-			shadowRendering.renderArea = vk::Rect2D{ vk::Offset2D{ 0, 0 },
-				vk::Extent2D{ k_ShadowMapSize, k_ShadowMapSize } };
-			shadowRendering.layerCount = 1;
-			shadowRendering.colorAttachmentCount = 0;
-			shadowRendering.pColorAttachments = nullptr;
-			shadowRendering.pDepthAttachment = &shadowDepth;
-
-			commandBuffer.beginRendering(shadowRendering);
-			BeginDebugLabel(commandBuffer, "ShadowPass");
-
-			vk::Viewport shadowViewport{ 0.0f, 0.0f,
-				static_cast<float>(k_ShadowMapSize), static_cast<float>(k_ShadowMapSize), 0.0f, 1.0f };
-			commandBuffer.setViewport(0, shadowViewport);
-			commandBuffer.setScissor(0, vk::Rect2D{ vk::Offset2D{ 0, 0 },
-				vk::Extent2D{ k_ShadowMapSize, k_ShadowMapSize } });
+			const PipelineDesc shadowDesc{
+				.vertexModule   = shadowShader->module(),
+				.fragmentModule = shadowShader->module(),
+				.vertexEntry    = shadowShader->vertexEntry(),
+				.fragmentEntry  = shadowShader->fragmentEntry(),
+				.vertexStride   = k_MeshVertexStride,
+				.colorFormat    = vk::Format::eUndefined,
+				.depthFormat    = m_ShadowImages[0].getFormat()
+			};
+			vk::raii::Pipeline& shadowPipeline =
+				m_PipelineCache->GetOrCreate(shadowDesc, shadowShader->vertexInput());
+			commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *shadowPipeline);
+			counters.pipelineBinds++;
 
 			// 阴影相机不乘 k_FlipY,Vulkan 的 y 向下把绕序翻了一次 —— 主 pass 的
 			// 正面在这里是 CW。剔正面,写进深度的是背面,压掉大部分自阴影。
@@ -963,76 +1006,96 @@ namespace Fish {
 			commandBuffer.setDepthTestEnable(vk::True);
 			commandBuffer.setDepthWriteEnable(vk::True);
 
-			commandBuffer.pushConstants<glm::mat4>(m_PipelineCache->layout(),
-				vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0, shadowVP);
-			counters.pushConstantCalls++;
-
-			const PipelineDesc shadowDesc{
-				.vertexModule   = shadowShader->module(),
-				.fragmentModule = shadowShader->module(),
-				.vertexEntry    = shadowShader->vertexEntry(),
-				.fragmentEntry  = shadowShader->fragmentEntry(),
-				.vertexStride   = k_MeshVertexStride,
-				.colorFormat    = vk::Format::eUndefined,
-				.depthFormat    = m_ShadowImage.getFormat()
-			};
-			vk::raii::Pipeline& shadowPipeline =
-				m_PipelineCache->GetOrCreate(shadowDesc, shadowShader->vertexInput());
-			commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *shadowPipeline);
-			counters.pipelineBinds++;
-
-			// set 1(阴影图)在这个 pass 里用不到,不绑;set 0 逐物体换 dynamic offset。
 			bool shadowBuffersBound = false;
-			for (const Instance& instance : items) {
-				if (!instance.castsShadow) {
-					counters.skippedNoShadow++;
-					continue;
-				}
-				if (instance.meshId >= m_Meshes.size()) {
-					counters.skippedInvalidMesh++;
-					FS_CORE_ASSERT(false, "Instance.meshId 超出 mesh 表");
-					continue;
-				}
-				const Mesh& mesh = m_Meshes[instance.meshId];
 
-				const uint32_t dynamicOffset = frame.PushObjectUbo(instance.transform,
-					instance.color, instance.textureSlot, instance.samplerSlot);
-				commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
-					m_PipelineCache->layout(), k_ObjectUboSet, *frame.descriptorSet(), dynamicOffset);
-				counters.descriptorSetBinds++;
+			for (uint32_t cascade = 0; cascade < k_ShadowCascadeCount; ++cascade) {
+				Image& shadowImage = m_ShadowImages[cascade];
+				const uint32_t size = k_ShadowCascadeResolutions[cascade];
 
-				if (!shadowBuffersBound) {
-					commandBuffer.bindVertexBuffers(0, *m_MeshVertexBuffer.getHandle(), { 0 });
-					commandBuffer.bindIndexBuffer(*m_MeshIndexBuffer.getHandle(), 0,
-						vk::IndexType::eUint32);
-					shadowBuffersBound = true;
+				// oldLayout 用 Undefined:上一轮结束在 ShaderReadOnly,但内容反正要清。
+				transitionSwapImage(commandBuffer, *shadowImage.getHandle(),
+					vk::ImageLayout::eUndefined, vk::ImageLayout::eDepthAttachmentOptimal,
+					vk::AccessFlagBits::eNone, vk::AccessFlagBits::eDepthStencilAttachmentWrite,
+					vk::PipelineStageFlagBits::eTopOfPipe,
+					vk::PipelineStageFlagBits::eEarlyFragmentTests | vk::PipelineStageFlagBits::eLateFragmentTests,
+					vk::ImageAspectFlagBits::eDepth);
+
+				vk::RenderingAttachmentInfo shadowDepth{};
+				shadowDepth.imageView = *shadowImage.getView();
+				shadowDepth.imageLayout = vk::ImageLayout::eDepthAttachmentOptimal;
+				shadowDepth.loadOp = vk::AttachmentLoadOp::eClear;
+				shadowDepth.storeOp = vk::AttachmentStoreOp::eStore;
+				shadowDepth.clearValue = vk::ClearDepthStencilValue(1.0f, 0);
+
+				vk::RenderingInfo shadowRendering{};
+				shadowRendering.renderArea = vk::Rect2D{ vk::Offset2D{ 0, 0 },
+					vk::Extent2D{ size, size } };
+				shadowRendering.layerCount = 1;
+				shadowRendering.colorAttachmentCount = 0;
+				shadowRendering.pColorAttachments = nullptr;
+				shadowRendering.pDepthAttachment = &shadowDepth;
+
+				commandBuffer.beginRendering(shadowRendering);
+				BeginDebugLabel(commandBuffer, kShadowPassNames[cascade]);
+
+				vk::Viewport shadowViewport{ 0.0f, 0.0f,
+					static_cast<float>(size), static_cast<float>(size), 0.0f, 1.0f };
+				commandBuffer.setViewport(0, shadowViewport);
+				commandBuffer.setScissor(0, vk::Rect2D{ vk::Offset2D{ 0, 0 },
+					vk::Extent2D{ size, size } });
+
+				commandBuffer.pushConstants<uint32_t>(m_PipelineCache->layout(),
+					vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
+					0, cascade);
+				counters.pushConstantCalls++;
+
+				for (uint32_t index : shadowLists[cascade]) {
+					const Instance& instance = items[index];
+					if (instance.meshId >= m_Meshes.size()) {
+						counters.skippedInvalidMesh++;
+						continue;
+					}
+					const Mesh& mesh = m_Meshes[instance.meshId];
+
+					const uint32_t dynamicOffset = frame.PushObjectUbo(instance.transform,
+						instance.color, instance.textureSlot, instance.samplerSlot);
+					commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
+						m_PipelineCache->layout(), k_ObjectUboSet, *frame.descriptorSet(), dynamicOffset);
+					counters.descriptorSetBinds++;
+
+					if (!shadowBuffersBound) {
+						commandBuffer.bindVertexBuffers(0, *m_MeshVertexBuffer.getHandle(), { 0 });
+						commandBuffer.bindIndexBuffer(*m_MeshIndexBuffer.getHandle(), 0,
+							vk::IndexType::eUint32);
+						shadowBuffersBound = true;
+					}
+
+					CoveragePoints::RenderMeshPath.Hit();
+					if (mesh.indexCount > 0) {
+						commandBuffer.drawIndexed(mesh.indexCount, 1, mesh.firstIndex,
+							static_cast<int32_t>(mesh.firstVertex), 0);
+						counters.indexedDraws++;
+						CoveragePoints::RenderIndexed.Hit();
+					}
+					else {
+						commandBuffer.draw(mesh.vertexCount, 1, mesh.firstVertex, 0);
+						counters.nonIndexedDraws++;
+						CoveragePoints::RenderNonIndexed.Hit();
+					}
+					counters.drawnShadow++;
 				}
 
-				CoveragePoints::RenderMeshPath.Hit();
-				if (mesh.indexCount > 0) {
-					commandBuffer.drawIndexed(mesh.indexCount, 1, mesh.firstIndex,
-						static_cast<int32_t>(mesh.firstVertex), 0);
-					counters.indexedDraws++;
-					CoveragePoints::RenderIndexed.Hit();
-				}
-				else {
-					commandBuffer.draw(mesh.vertexCount, 1, mesh.firstVertex, 0);
-					counters.nonIndexedDraws++;
-					CoveragePoints::RenderNonIndexed.Hit();
-				}
-				counters.drawnShadow++;
+				EndDebugLabel(commandBuffer);
+				commandBuffer.endRendering();
+
+				// 主 pass 要从片元着色器采样这张图,写完才能读。
+				transitionSwapImage(commandBuffer, *shadowImage.getHandle(),
+					vk::ImageLayout::eDepthAttachmentOptimal, vk::ImageLayout::eShaderReadOnlyOptimal,
+					vk::AccessFlagBits::eDepthStencilAttachmentWrite, vk::AccessFlagBits::eShaderRead,
+					vk::PipelineStageFlagBits::eEarlyFragmentTests | vk::PipelineStageFlagBits::eLateFragmentTests,
+					vk::PipelineStageFlagBits::eFragmentShader,
+					vk::ImageAspectFlagBits::eDepth);
 			}
-
-			EndDebugLabel(commandBuffer);
-			commandBuffer.endRendering();
-
-			// 主 pass 要从片元着色器采样这张图,写完才能读。
-			transitionSwapImage(commandBuffer, *m_ShadowImage.getHandle(),
-				vk::ImageLayout::eDepthAttachmentOptimal, vk::ImageLayout::eShaderReadOnlyOptimal,
-				vk::AccessFlagBits::eDepthStencilAttachmentWrite, vk::AccessFlagBits::eShaderRead,
-				vk::PipelineStageFlagBits::eEarlyFragmentTests | vk::PipelineStageFlagBits::eLateFragmentTests,
-				vk::PipelineStageFlagBits::eFragmentShader,
-				vk::ImageAspectFlagBits::eDepth);
 		}
 
 		// oldLayout 用 Undefined,含义是"上一帧画了什么不管",所以不用记住它原来的布局。
@@ -1107,27 +1170,7 @@ namespace Fish {
 			counters.descriptorSetBinds++;
 		}
 
-		// 光是全局量,整帧推一次。viewProj 现在也是每 pass 一次 —— 相机不再跟着
-		// item 走。光源和 lightViewProj 各推自己那一段,不能推整个结构,
-		// 否则会把别的段清零。
-		if (m_PipelineCache.has_value()) {
-			const LightConstants lightConstants{
-				.direction = glm::vec4(glm::normalize(light.direction), 0.0f),
-				.color     = glm::vec4(light.color, 1.0f),
-				.ambient   = glm::vec4(light.ambient, 1.0f) };
-			// stageFlags 必须覆盖 layout 里那段 range 的 stageFlags(layout 只有一段,
-			// 是 vertex|fragment),只写 fragment 会撞 01796。
-			commandBuffer.pushConstants<LightConstants>(m_PipelineCache->layout(),
-				vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
-				offsetof(PushConstants, light), lightConstants);
-
-			commandBuffer.pushConstants<glm::mat4>(m_PipelineCache->layout(),
-				vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0, mainVP);
-			commandBuffer.pushConstants<glm::mat4>(m_PipelineCache->layout(),
-				vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
-				offsetof(PushConstants, lightViewProj), shadowVP);
-			counters.pushConstantCalls += 3;
-		}
+		// 主相机、光照、级联 VP 都在 set 2 的 UBO 里;主 pass 不再推 push constant。
 
 		vk::Pipeline boundPipeline = nullptr;
 		bool         meshBuffersBound = false;

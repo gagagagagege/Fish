@@ -16,12 +16,17 @@ namespace Fish {
 	// set 的划分见 texture.slang 的注释。
 	inline constexpr uint32_t k_ObjectUboSet     = 0;
 	inline constexpr uint32_t k_ObjectUboBinding = 0;
+	// 主相机 + 光/级联,每帧一个 set,两个 UBO 都是 dynamic。
+	inline constexpr uint32_t k_ShadowUboSet            = 2;
+	inline constexpr uint32_t k_MainCameraUboBinding    = 0;   // MainCameraUbo
+	inline constexpr uint32_t k_LightCascadeUboBinding  = 1;   // LightCascadeUbo
 	inline constexpr uint32_t k_TextureSet       = 1;
 	inline constexpr uint32_t k_TextureImageBinding   = 0;   // Texture2D textures[]
 	inline constexpr uint32_t k_TextureSamplerBinding = 1;   // SamplerState samplers[]
-	// 阴影图不走 bindless:全局只有一张,专用 binding 写一次。
-	inline constexpr uint32_t k_ShadowImageBinding   = 2;    // Texture2D<float> shadowMap
-	inline constexpr uint32_t k_ShadowSamplerBinding = 3;    // SamplerComparisonState
+	// 三张级联阴影图走描述符数组,不是纹理数组 —— 三档分辨率不同。
+	inline constexpr uint32_t k_ShadowImageBinding          = 2;  // Texture2D<float> shadowMaps[3]
+	inline constexpr uint32_t k_ShadowSamplerBinding        = 3;  // nearest
+	inline constexpr uint32_t k_ShadowSamplerLinearBinding  = 4;  // linear
 
 	// 两张表的格数上界。实际各取 min(设备 limit, 这个数),见 sampledImageTableSize()
 	// / samplerTableSize()。shader 写的是运行时数组,不带长度 —— 这些数只出现在

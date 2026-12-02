@@ -29,6 +29,16 @@ namespace Fish {
 
 		CreateUbo(k_InitialObjectsPerFrame);
 
+		m_mainCameraUbo = Buffer(sizeof(MainCameraUbo), vk::BufferUsageFlagBits::eUniformBuffer,
+			vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+			context);
+		m_mainCameraMapped = m_mainCameraUbo.map(0, sizeof(MainCameraUbo));
+
+		m_lightCascadeUbo = Buffer(sizeof(LightCascadeUbo), vk::BufferUsageFlagBits::eUniformBuffer,
+			vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+			context);
+		m_lightCascadeMapped = m_lightCascadeUbo.map(0, sizeof(LightCascadeUbo));
+
 		m_commandBuffer = commandPool.allocateBuffer();
 
 		m_presentCompleteSemaphore = vk::raii::Semaphore(context->device, vk::SemaphoreCreateInfo{});
@@ -83,14 +93,30 @@ namespace Fish {
 
 	void FrameData::EnsureDescriptorSet(DescriptorAllocator& descriptorAllocator)
 	{
-		if (*m_descriptorSet != nullptr)
-			return;
+		if (*m_descriptorSet == nullptr) {
+			m_descriptorSet = descriptorAllocator.allocateSet(k_ObjectUboSet);
 
-		m_descriptorSet = descriptorAllocator.allocateSet(k_ObjectUboSet);
+			descriptorAllocator.writeUniformBuffer(m_descriptorSet, k_ObjectUboBinding,
+				vk::DescriptorBufferInfo{ .buffer = m_uniformBuffer.getHandle(), .offset = 0,
+					.range = sizeof(ObjectUbo) });
+		}
 
-		descriptorAllocator.writeUniformBuffer(m_descriptorSet, k_ObjectUboBinding,
-			vk::DescriptorBufferInfo{ .buffer = m_uniformBuffer.getHandle(), .offset = 0,
-				.range = sizeof(ObjectUbo) });
+		if (*m_shadowUboSet == nullptr) {
+			m_shadowUboSet = descriptorAllocator.allocateSet(k_ShadowUboSet);
+
+			descriptorAllocator.writeUniformBuffer(m_shadowUboSet, k_MainCameraUboBinding,
+				vk::DescriptorBufferInfo{ .buffer = m_mainCameraUbo.getHandle(), .offset = 0,
+					.range = sizeof(MainCameraUbo) });
+			descriptorAllocator.writeUniformBuffer(m_shadowUboSet, k_LightCascadeUboBinding,
+				vk::DescriptorBufferInfo{ .buffer = m_lightCascadeUbo.getHandle(), .offset = 0,
+					.range = sizeof(LightCascadeUbo) });
+		}
+	}
+
+	void FrameData::UpdateShadowUbos(const MainCameraUbo& mainCamera, const LightCascadeUbo& lightCascade)
+	{
+		memcpy(m_mainCameraMapped, &mainCamera, sizeof(mainCamera));
+		memcpy(m_lightCascadeMapped, &lightCascade, sizeof(lightCascade));
 	}
 
 	void FrameData::EnsureUboCapacity(DescriptorAllocator& descriptorAllocator, uint32_t objectCount)

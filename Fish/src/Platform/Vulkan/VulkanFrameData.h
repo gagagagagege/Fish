@@ -37,29 +37,32 @@ namespace Fish {
 	static_assert(offsetof(ObjectUbo, normalMatrix) == 96, "ObjectUbo.normalMatrix 不在 offset 96");
 	static_assert(sizeof(ObjectUbo) == 160, "ObjectUbo 不是 160 字节");
 
-	// 光源那一段单独推,offset 接在 viewProj 后面。
-	struct LightConstants
+	// 主相机的逐帧数据。set 2 binding 0。
+	struct MainCameraUbo
 	{
-		glm::vec4 direction;   // xyz = 世界空间光传播方向(归一化)
-		glm::vec4 color;       // rgb = 线性颜色,强度已经乘进来
-		glm::vec4 ambient;     // rgb = 线性环境光
+		glm::mat4 viewProj;
 	};
-	static_assert(offsetof(LightConstants, color) == 16, "LightConstants.color 不在 offset 16");
-	static_assert(offsetof(LightConstants, ambient) == 32, "LightConstants.ambient 不在 offset 32");
-	static_assert(sizeof(LightConstants) == 48, "LightConstants 不是 48 字节");
+	static_assert(sizeof(MainCameraUbo) == 64, "MainCameraUbo 不是 64 字节");
 
+	// 三档级联 + 光。set 2 binding 1。字段顺序必须和 lit.slang / shadow.slang 一致。
+	struct alignas(16) LightCascadeUbo
+	{
+		glm::mat4 cascadeVP[3];   // 192
+		glm::vec4 splits;         // near, split0, split1, far
+		glm::vec4 texelSizes;     // 三档纹素的世界尺寸
+		glm::vec4 invResolutions; // 1 / 分辨率,PCF 的 uv 偏移用
+		glm::vec4 lightDirection; // xyz = 世界空间光传播方向
+		glm::vec4 lightColor;
+		glm::vec4 ambientColor;
+	};
+	static_assert(sizeof(LightCascadeUbo) == 288, "LightCascadeUbo 不是 288 字节");
+
+	// 阴影 pass 只剩一个级联编号。
 	struct PushConstants
 	{
-		glm::mat4      viewProj;      // 0..63   当前 pass 的相机
-		LightConstants light;         // 64..111
-		glm::mat4      lightViewProj; // 112..175 主 pass 采样阴影用
+		uint32_t cascadeIndex;
 	};
-	static_assert(offsetof(PushConstants, light) == 64, "PushConstants.light 不在 offset 64");
-	static_assert(offsetof(PushConstants, lightViewProj) == 112, "PushConstants.lightViewProj 不在 offset 112");
-	static_assert(sizeof(PushConstants) == 176, "PushConstants 不是 176 字节");
-	// 规范只保证 maxPushConstantsSize >= 128;本机原生 4060 报 256,
-	// D3D12 翻译层设备只报 128 —— 那类设备上这个结构用不了。
-	static_assert(sizeof(PushConstants) <= 256, "push constant 超过 256 字节");
+	static_assert(sizeof(PushConstants) == 4, "PushConstants 不是 4 字节");
 
 	// 环形缓冲的起始容量
 	inline constexpr uint32_t k_InitialObjectsPerFrame = 128;
@@ -73,12 +76,16 @@ namespace Fish {
 
 		vk::raii::CommandBuffer& commandBuffer() { return m_commandBuffer; }
 		vk::raii::DescriptorSet& descriptorSet() { return m_descriptorSet; }
+		vk::raii::DescriptorSet& shadowUboSet() { return m_shadowUboSet; }
 		vk::raii::Semaphore&     presentCompleteSemaphore() { return m_presentCompleteSemaphore; }
 		vk::raii::Fence&         inFlightFence() { return m_inFlightFence; }
 
-		// 只分配 set 0(UBO)。贴图那张表只有一份,归 VulkanRendererAPI ——
-		// 它和帧槽无关。
+		// 只分配 set 0(逐物体 UBO)和 set 2(主相机 + 级联 UBO)。贴图那张表
+		// 只有一份,归 VulkanRendererAPI —— 它和帧槽无关。
 		void EnsureDescriptorSet(DescriptorAllocator& descriptorAllocator);
+
+		// 每帧拟合完级联之后调。两个 buffer 是 host-visible + coherent。
+		void UpdateShadowUbos(const MainCameraUbo& mainCamera, const LightCascadeUbo& lightCascade);
 
 		void EnsureUboCapacity(DescriptorAllocator& descriptorAllocator, uint32_t objectCount);
 
@@ -112,7 +119,12 @@ namespace Fish {
 		void CreateUbo(uint32_t capacity);
 
 		Buffer                  m_uniformBuffer;
+		Buffer                  m_mainCameraUbo;
+		Buffer                  m_lightCascadeUbo;
 		vk::raii::DescriptorSet m_descriptorSet = nullptr;
+		vk::raii::DescriptorSet m_shadowUboSet = nullptr;
+		void*                   m_mainCameraMapped = nullptr;
+		void*                   m_lightCascadeMapped = nullptr;
 		vk::raii::CommandBuffer m_commandBuffer = nullptr;
 		vk::raii::Semaphore     m_presentCompleteSemaphore = nullptr;
 		vk::raii::Fence         m_inFlightFence = nullptr;

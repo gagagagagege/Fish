@@ -29,6 +29,9 @@ namespace Fish {
 		// 方向光跨帧保留:不调就沿用上一次的值,SceneData 里有一份默认光。
 		static void SetLight(const Light& light);
 
+		// 阴影级联分界:near, split0, split1, far。不调就用 0.1/8/24/60。
+		static void SetShadowSplits(const glm::vec4& splits);
+
 		static void EndScene();
 		static void Submit(const Instance& instance);
 
@@ -71,6 +74,7 @@ namespace Fish {
 			std::vector<Camera*>                    Cameras;
 			std::array<CameraId, k_RenderPassCount> PassCameras;
 			Light                                   CurrentLight;
+			glm::vec4                               ShadowSplits{ 0.1f, 8.0f, 24.0f, 60.0f };
 		};
 
 		static SceneData* s_SceneData;
