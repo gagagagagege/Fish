@@ -196,7 +196,7 @@
 | # | 事项 | 现状 |
 |---|---|---|
 | 1 | mip 导入 | 需要 DDS/KTX2;`copyFrom` 只写第 0 层(`VulkanImage.h:31`) |
-| 2 | mip 生成 | blit 或 compute;本机 sRGB 无 storage |
+| 2 | mip 生成 | 已完成(2026-12-07):`loadFromFile` 按 extent 走 blit 全链;边界尺寸和 sRGB 过滤见欠账 |
 | 3 | 批的顶点上传 | 每帧全量 memcpy(`VulkanRendererAPI.cpp:384`) |
 | 4 | 深度图按层指定 | `VulkanImage.h:27` 的 TODO。阴影 pass 只用 layer 0,分层阴影(CSM)未做 |
 
@@ -245,6 +245,15 @@
 - 帧时约 1.30 ms(400 精灵),上一轮记录是 1.15–1.20;场景多了阴影 pass 和接收面,不是干净 A/B。
 - `Layer3D` 替换掉两个旧 layer 之后,`BatchingSubmit` / 批处理那条路在应用层零调用者;`batch.slang`、`CreateVertexBuffer`、`CreateIndexBuffer`、`flat_color.slang` 都保留但运行期不再触发。
 - `Layer3D` 的地面是 20×20 的单 quad,场景内容写死(3 个 cube);透视相机默认 `(0,0,3)`、俯仰 0,地面在视野下半部。
+- mip 生成(2026-12-07):`loadFromFile` 的 blit 全链已落地,只在 64×64、2 的幂、正方形、sRGB 的 `Checkerboard.png` 上跑过一次(`image.mip_upload` hits=1,验证层 0)。下面这些没触发过:
+  - 非 2 次幂 / 非正方形(如 100×37):后几层是 `1×N`,`max(1u, x>>1)` 这条路径没跑
+  - 1×1 图传 `generateMipmaps=true`:`mipLevels == 1` 直接转采样布局的分支(`VulkanTexture.cpp:74-78`)没跑
+  - 1024×1024 的满链 11 层
+  - 各向异性选层是否生效只靠目视,没有数值证据
+  - sRGB 格式下 `vkCmdBlitImage` 的过滤在编码值空间还是线性空间,没核对规范
+  - 生成是加载期同步 `waitIdle`,大图或大量纹理的启动耗没测
+- mip 画面 A/B 没做:远处混叠在开 mip 前后的对比没有截图,也没有真人目视记录。
+- 材质贴图没接进导入/mesh:目前只有地面手动换 `Checkerboard`,`cube` 仍绑 `White.png`,`MeshImporter` 不读材质。
 
 ## 旧层号对照
 
