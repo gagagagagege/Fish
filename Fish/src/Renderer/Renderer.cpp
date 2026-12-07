@@ -190,7 +190,7 @@ namespace Fish {
 	}
 
 	Ref<Texture2D> Renderer::CreateTexture2D(const std::string& path,
-		bool generateMipmaps, uint32_t mipLevels)
+		bool generateMipmaps)
 	{
 		auto* vulkan = dynamic_cast<VulkanRendererAPI*>(s_RendererAPI);
 		FS_CORE_ASSERT(vulkan, "CreateTexture2D 需要 Vulkan 后端");
@@ -199,7 +199,7 @@ namespace Fish {
 
 		// 后端指针要传进去 —— 贴图析构时由它把槽位收回去。
 		auto texture = std::make_shared<VulkanTexture2D>(vulkan->m_DeviceContext.get(),
-			vulkan->m_TransientPool, vulkan, path, generateMipmaps, mipLevels);
+			vulkan->m_TransientPool, vulkan, path, generateMipmaps);
 
 		// 槽位由后端发号,应用层不管 —— 也就没有"槽位撞了"和"登记得太晚"两种错。
 		const VulkanRendererAPI::BindlessTextureIndices indices =

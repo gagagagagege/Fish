@@ -19,6 +19,7 @@ public:
 private:
 	Fish::Ref<Fish::Shader>    m_LitShader;
 	Fish::Ref<Fish::Texture2D> m_WhiteTexture;
+	Fish::Ref<Fish::Texture2D> m_CheckerTexture;
 	Fish::SceneInstance        m_CubeScene;
 	Fish::MeshId               m_GroundMesh = Fish::k_InvalidMeshId;
 

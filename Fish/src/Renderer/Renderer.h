@@ -46,9 +46,9 @@ namespace Fish {
 		static Ref<VertexBuffer> CreateVertexBuffer(const void* data, size_t size, uint32_t stride);
 		static Ref<IndexBuffer>  CreateIndexBuffer(const uint32_t* indices, uint32_t count);
 
-		// 两个 mip 参数的语义和 texture::loadFromFile 一致。
+		// generateMipmaps = true 时按图片尺寸生成到 1×1 的整条链。
 		static Ref<Texture2D>    CreateTexture2D(const std::string& path,
-			bool generateMipmaps = false, uint32_t mipLevels = 1);
+			bool generateMipmaps = false);
 
 		static void SetClearColor(const glm::vec4& color);
 

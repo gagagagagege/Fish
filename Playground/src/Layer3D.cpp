@@ -19,17 +19,21 @@ Layer3D::Layer3D()
 	const std::string shaderDir = "Fish/src/Platform/Vulkan/shaders/";
 	m_LitShader = Fish::Renderer::CreateShader("Lit", shaderDir + "lit.spv");
 
-	m_WhiteTexture = Fish::Renderer::CreateTexture2D("Playground/assets/textures/White.png");
+	m_WhiteTexture   = Fish::Renderer::CreateTexture2D("Playground/assets/textures/White.png");
+	// 层数后端按图片尺寸算,这里只说要 mip。
+	m_CheckerTexture = Fish::Renderer::CreateTexture2D(
+		"Playground/assets/textures/Checkerboard.png", true);
 
 	// 1×1×1,中心在原点,y 从 -0.5 到 0.5。
 	m_CubeScene = Fish::ImportScene("Playground/assets/models/cube.obj", m_LitShader);
 
 	// 地面用同一份单位 quad,法线 +z,靠变换转到 XZ 平面。
+	// UV 直接乘 10:一张 64×64 棋盘格铺满 20 m 时格子太大,看不到远处混叠。
 	const Fish::MeshVertex groundVertices[4] = {
-		{ {-0.5f, -0.5f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f, 1.0f} },
-		{ { 0.5f, -0.5f, 0.0f}, {1.0f, 0.0f}, {0.0f, 0.0f, 1.0f} },
-		{ { 0.5f,  0.5f, 0.0f}, {1.0f, 1.0f}, {0.0f, 0.0f, 1.0f} },
-		{ {-0.5f,  0.5f, 0.0f}, {0.0f, 1.0f}, {0.0f, 0.0f, 1.0f} },
+		{ {-0.5f, -0.5f, 0.0f}, { 0.0f,  0.0f}, {0.0f, 0.0f, 1.0f} },
+		{ { 0.5f, -0.5f, 0.0f}, {10.0f,  0.0f}, {0.0f, 0.0f, 1.0f} },
+		{ { 0.5f,  0.5f, 0.0f}, {10.0f, 10.0f}, {0.0f, 0.0f, 1.0f} },
+		{ {-0.5f,  0.5f, 0.0f}, { 0.0f, 10.0f}, {0.0f, 0.0f, 1.0f} },
 	};
 	const uint32_t groundIndices[6] = { 0, 1, 2, 2, 3, 0 };
 	m_GroundMesh = Fish::Renderer::CreateMesh(groundVertices, 4, groundIndices, 6);
@@ -58,8 +62,8 @@ void Layer3D::OnUpdate(Fish::Timestep ts)
 		.meshId      = m_GroundMesh,
 		.transform   = groundTransform,
 		.color       = m_GroundColor,
-		.textureSlot = m_WhiteTexture->GetBindlessIndex(),
-		.samplerSlot = m_WhiteTexture->GetSamplerIndex(),
+		.textureSlot = m_CheckerTexture->GetBindlessIndex(),
+		.samplerSlot = m_CheckerTexture->GetSamplerIndex(),
 		.castsShadow = false,
 		.shader      = m_LitShader });
 

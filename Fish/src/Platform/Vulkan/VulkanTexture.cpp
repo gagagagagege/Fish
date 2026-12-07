@@ -30,7 +30,7 @@ namespace Fish {
 	}
 
 	texture texture::loadFromFile(VulkanContext* context, CommandPool& transientPool, const char* path,
-		bool generateMipmaps, uint32_t mipLevels)
+		bool generateMipmaps)
 	{
 		int texWidth = 0, texHeight = 0, texChannels = 0;
 		// 和 OpenGLTexture.cpp:12 对齐。stb 默认首行是图片顶部,不翻的话贴图上下颠倒。
@@ -46,14 +46,8 @@ namespace Fish {
 		const uint32_t width  = static_cast<uint32_t>(texWidth);
 		const uint32_t height = static_cast<uint32_t>(texHeight);
 
-		// 不生成时层数没有意义,填多了只会得到一条没人写的链;生成时 1 表示不生成。
-		if (!generateMipmaps && mipLevels != 1)
-			throw std::invalid_argument(std::string("mipLevels must be 1 when generateMipmaps is false: ") + path);
-
-		const uint32_t fullMipLevels = CalcFullMipLevels(width, height);
-		if (generateMipmaps && (mipLevels == 0 || mipLevels > fullMipLevels))
-			throw std::invalid_argument(std::string("mipLevels out of range [1, ") +
-				std::to_string(fullMipLevels) + "]: " + path);
+		// 层数只由尺寸决定;调用方只说要或不要。
+		const uint32_t mipLevels = generateMipmaps ? CalcFullMipLevels(width, height) : 1;
 
 		const vk::DeviceSize imageSize = static_cast<vk::DeviceSize>(width) * height * channels;
 
@@ -70,13 +64,14 @@ namespace Fish {
 			.mipLevels = mipLevels }, context);
 
 		// 生成时整条链都要先落到 TransferDstOptimal,blit 把每一层当目标写。
-		const uint32_t transitionLevels = generateMipmaps ? mipLevels : 1;
+		const uint32_t transitionLevels = mipLevels;
 
 		vk::raii::CommandBuffer commandBuffer = beginSingleTimeCommands(context, transientPool);
 		tex.m_image.transitionLayout(commandBuffer, vk::ImageLayout::eUndefined,
 			vk::ImageLayout::eTransferDstOptimal, transitionLevels);
 		tex.m_image.copyFrom(commandBuffer, stagingBuffer.getHandle(), width, height);
-		if (generateMipmaps && mipLevels > 1)
+		// mipLevels == 1 时(1×1 图或不开 mip)没有下一层可写,直接转到采样布局。
+		if (mipLevels > 1)
 			tex.m_image.generateMipmaps(commandBuffer);
 		else
 			tex.m_image.transitionLayout(commandBuffer, vk::ImageLayout::eTransferDstOptimal,

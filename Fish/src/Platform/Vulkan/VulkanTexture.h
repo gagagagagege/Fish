@@ -18,10 +18,9 @@ namespace Fish {
 	{
 	public:
 		texture() = default;
-		// generateMipmaps = false 时 mipLevels 必须是 1;true 时按传进来的层数
-		// blit 生成,1 表示不生成。层数不能超过整条链(floor(log2(max(w,h))) + 1)。
+		// true 时按图片尺寸生成到 1×1 的整条链;false 时只留第 0 层。
 		static texture loadFromFile(VulkanContext* context, CommandPool& transientPool, const char* path,
-			bool generateMipmaps = false, uint32_t mipLevels = 1);
+			bool generateMipmaps = false);
 
 		Image&               getImage() { return m_image; }
 		// VulkanTexture2D::GetWidth() 是 const 的,而 texture 挂在它身上 ——
