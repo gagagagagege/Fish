@@ -146,11 +146,18 @@ namespace Fish {
 		m_Frames = Frames(k_MaxFramesInFlight, m_DeviceContext.get(), m_CommandPool);
 
 		CreateShadowResources();
+		CreatePostImages();
 
 		// 后端自己的 shader:阴影 pass 不走应用层的材质表。必须在第一个描述符集
 		// 分配之前建 —— 它声明的 set 0 UBO 要进 layout。
 		m_ShadowShader = std::make_shared<VulkanShader>(m_DeviceContext.get(),
 			m_DescriptorAllocator, "Shadow", "Fish/src/Platform/Vulkan/shaders/shadow.spv");
+
+		// 两个 post pass 各一个 shader,片元入口都叫 fragMain。
+		m_PostTonemapShader = std::make_shared<VulkanShader>(m_DeviceContext.get(),
+			m_DescriptorAllocator, "PostTonemap", "Fish/src/Platform/Vulkan/shaders/post_tonemap.spv");
+		m_PostFxaaShader = std::make_shared<VulkanShader>(m_DeviceContext.get(),
+			m_DescriptorAllocator, "PostFxaa", "Fish/src/Platform/Vulkan/shaders/post_fxaa.spv");
 
 		// 批的顶点缓冲每帧槽一份,槽数跟着帧在飞数走。真正的 Buffer 推迟到
 		// 第一次画那个批时才建 —— 那时才知道要多大。
@@ -312,6 +319,81 @@ namespace Fish {
 				" 个槽位,上限是 " + std::to_string(m_SamplerCapacity));
 		}
 		return m_NextSamplerSlot++;
+	}
+
+	void VulkanRendererAPI::CreatePostImages()
+	{
+		// 16F 要同时能当颜色附件、被采样、线性过滤;缺一个 post 就用不了这张图。
+		const vk::FormatProperties formatProps =
+			m_DeviceContext->physicalDevice.getFormatProperties(vk::Format::eR16G16B16A16Sfloat);
+		const vk::FormatFeatureFlags required = vk::FormatFeatureFlagBits::eColorAttachment
+			| vk::FormatFeatureFlagBits::eSampledImage
+			| vk::FormatFeatureFlagBits::eSampledImageFilterLinear;
+		if ((formatProps.optimalTilingFeatures & required) != required)
+			throw std::runtime_error("R16G16B16A16_SFLOAT 缺少离屏后处理需要的 format feature");
+
+		// 每个帧槽一张。recreate 前已经 waitIdle,旧的可以当场换掉。
+		const vk::Extent2D extent = m_SwapChain.extent();
+		m_PostImages.resize(k_MaxFramesInFlight);
+		for (Image& image : m_PostImages) {
+			image = Image(PostMapDesc{
+				.extent = ImageExtent{ extent.width, extent.height },
+				.format = TextureFormat::RGBA16_SFLOAT }, m_DeviceContext.get());
+		}
+
+		// tonemap 的输出。UNORM 让 shader 手动编码后的值按原样存下来,
+		// post pass 读到的就是编码值,不做隐式转换。
+		m_PostLdrImages.resize(k_MaxFramesInFlight);
+		for (Image& image : m_PostLdrImages) {
+			image = Image(PostMapDesc{
+				.extent = ImageExtent{ extent.width, extent.height },
+				.format = TextureFormat::RGBA8_UNORM }, m_DeviceContext.get());
+		}
+
+		// 两个 post pass 都采样整帧,只需要 clamp + linear,不涉及 mip。
+		if (m_PostSampler == nullptr) {
+			m_PostSampler = vk::raii::Sampler(m_DeviceContext->device, vk::SamplerCreateInfo{
+				.magFilter = vk::Filter::eLinear,
+				.minFilter = vk::Filter::eLinear,
+				.mipmapMode = vk::SamplerMipmapMode::eNearest,
+				.addressModeU = vk::SamplerAddressMode::eClampToEdge,
+				.addressModeV = vk::SamplerAddressMode::eClampToEdge,
+				.addressModeW = vk::SamplerAddressMode::eClampToEdge,
+				.minLod = 0.0f,
+				.maxLod = 0.0f });
+		}
+
+		// 表已经建出来的话,resize 换图后立刻改描述符;没建则由
+		// EnsureTextureTable 第一次建表时一起写。
+		WritePostDescriptors();
+	}
+
+	void VulkanRendererAPI::WritePostDescriptors()
+	{
+		// 调用时 set 1 必须已经在 layout 里,也就是 post shader 已经创建过。
+		if (m_TextureTableSet == nullptr || m_PostImages.empty())
+			return;
+
+		std::vector<vk::DescriptorImageInfo> colorInfos;
+		std::vector<vk::DescriptorImageInfo> ldrInfos;
+		colorInfos.reserve(m_PostImages.size());
+		ldrInfos.reserve(m_PostLdrImages.size());
+		for (Image& image : m_PostImages) {
+			colorInfos.push_back({ .imageView = *image.getView(),
+				.imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal });
+		}
+		for (Image& image : m_PostLdrImages) {
+			ldrInfos.push_back({ .imageView = *image.getView(),
+				.imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal });
+		}
+
+		m_DescriptorAllocator.writeSampledImages(m_TextureTableSet,
+			k_PostColorImagesBinding, 0, colorInfos);
+		m_DescriptorAllocator.writeSampledImages(m_TextureTableSet,
+			k_PostLdrImagesBinding, 0, ldrInfos);
+		m_DescriptorAllocator.writeSamplers(m_TextureTableSet,
+			k_PostSamplerBinding, 0,
+			{ vk::DescriptorImageInfo{ .sampler = *m_PostSampler } });
 	}
 
 	VulkanRendererAPI::BindlessTextureIndices VulkanRendererAPI::RegisterTexture(texture& tex)
@@ -606,6 +688,8 @@ namespace Fish {
 		m_DescriptorAllocator.writeSamplers(m_TextureTableSet,
 			k_ShadowSamplerLinearBinding, 0,
 			{ vk::DescriptorImageInfo{ .sampler = *m_ShadowSamplerLinear } });
+
+		WritePostDescriptors();
 	}
 
 	// 管线缓存、贴图 set 缓存和每个帧槽的描述符集都推迟到这里 —— 它们都依赖
@@ -622,12 +706,13 @@ namespace Fish {
 		if (m_PipelineCache.has_value())
 			return;
 
+		// range 按最大的那份登记;阴影只写前 4B,post 写满 12B。
 		m_PipelineCache.emplace(m_DeviceContext.get(),
 			m_DescriptorAllocator.layoutHandles(),
 			std::vector<vk::PushConstantRange>{ vk::PushConstantRange{
 				.stageFlags = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
 				.offset = 0,
-				.size = sizeof(PushConstants) } });
+				.size = sizeof(PostPushConstants) } });
 	}
 
 	VulkanRendererAPI::~VulkanRendererAPI()
@@ -819,9 +904,11 @@ namespace Fish {
 		if (m_FramebufferResized) {
 			m_FramebufferResized = false;
 			m_SwapChain.recreate();
+			CreatePostImages();
 		}
 
 		FrameData& frame = m_Frames.current();
+		const uint32_t frameSlot = m_Frames.currentIndex();
 
 		{
 			FS_PROFILE_SCOPE("Frame::WaitFence");
@@ -905,6 +992,7 @@ namespace Fish {
 		if (acquireResult == vk::Result::eErrorOutOfDateKHR || acquireResult == vk::Result::eErrorSurfaceLostKHR) {
 			CoveragePoints::PresentOutOfDate.Hit();
 			m_SwapChain.recreate();
+			CreatePostImages();
 			return;
 		}
 		if (acquireResult != vk::Result::eSuccess && acquireResult != vk::Result::eSuboptimalKHR) {
@@ -1098,8 +1186,11 @@ namespace Fish {
 			}
 		}
 
-		// oldLayout 用 Undefined,含义是"上一帧画了什么不管",所以不用记住它原来的布局。
-		transitionSwapImage(commandBuffer, m_SwapChain.images()[imageIndex],
+		// 主 pass 现在写 16F 离屏图;交换链留给最后的 fxaa pass。
+		Image& postHdr = m_PostImages[frameSlot];
+		Image& postLdr = m_PostLdrImages[frameSlot];
+
+		transitionSwapImage(commandBuffer, *postHdr.getHandle(),
 			vk::ImageLayout::eUndefined, vk::ImageLayout::eColorAttachmentOptimal,
 			vk::AccessFlagBits::eNone, vk::AccessFlagBits::eColorAttachmentWrite,
 			vk::PipelineStageFlagBits::eTopOfPipe, vk::PipelineStageFlagBits::eColorAttachmentOutput,
@@ -1117,7 +1208,7 @@ namespace Fish {
 
 		// 清屏在这里
 		vk::RenderingAttachmentInfo colorAttachment{};
-		colorAttachment.imageView = *m_SwapChain.imageView(imageIndex);
+		colorAttachment.imageView = *postHdr.getView();
 		colorAttachment.imageLayout = vk::ImageLayout::eColorAttachmentOptimal;
 		colorAttachment.loadOp = vk::AttachmentLoadOp::eClear;
 		colorAttachment.storeOp = vk::AttachmentStoreOp::eStore;
@@ -1196,7 +1287,7 @@ namespace Fish {
 				.vertexEntry    = shader->vertexEntry(),
 				.fragmentEntry  = shader->fragmentEntry(),
 				.vertexStride   = k_MeshVertexStride,
-				.colorFormat    = m_SwapChain.imageFormat(),
+				.colorFormat    = vk::Format::eR16G16B16A16Sfloat,
 				.depthFormat    = m_SwapChain.GetDepthFormat()
 			};
 			vk::raii::Pipeline& pipeline = m_PipelineCache->GetOrCreate(desc, shader->vertexInput());
@@ -1239,6 +1330,137 @@ namespace Fish {
 
 		// 批在 per-item 之后画。两条路并存,顺序是定死的:批里的东西盖在上面。
 		RecordBatches(commandBuffer, mainVP);
+
+		EndDebugLabel(commandBuffer);
+		commandBuffer.endRendering();
+
+		// ---- post pass 1:16F 线性 -> ACES -> 手动编码,写 UNORM ----
+		transitionSwapImage(commandBuffer, *postHdr.getHandle(),
+			vk::ImageLayout::eColorAttachmentOptimal, vk::ImageLayout::eShaderReadOnlyOptimal,
+			vk::AccessFlagBits::eColorAttachmentWrite, vk::AccessFlagBits::eShaderRead,
+			vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::PipelineStageFlagBits::eFragmentShader,
+			vk::ImageAspectFlagBits::eColor);
+
+		transitionSwapImage(commandBuffer, *postLdr.getHandle(),
+			vk::ImageLayout::eUndefined, vk::ImageLayout::eColorAttachmentOptimal,
+			vk::AccessFlagBits::eNone, vk::AccessFlagBits::eColorAttachmentWrite,
+			vk::PipelineStageFlagBits::eTopOfPipe, vk::PipelineStageFlagBits::eColorAttachmentOutput,
+			vk::ImageAspectFlagBits::eColor);
+
+		vk::RenderingAttachmentInfo tonemapAttachment{};
+		tonemapAttachment.imageView = *postLdr.getView();
+		tonemapAttachment.imageLayout = vk::ImageLayout::eColorAttachmentOptimal;
+		tonemapAttachment.loadOp = vk::AttachmentLoadOp::eDontCare;   // 全屏覆盖
+		tonemapAttachment.storeOp = vk::AttachmentStoreOp::eStore;
+
+		vk::RenderingInfo tonemapRendering{};
+		tonemapRendering.renderArea = vk::Rect2D{ vk::Offset2D{ 0, 0 }, extent };
+		tonemapRendering.layerCount = 1;
+		tonemapRendering.colorAttachmentCount = 1;
+		tonemapRendering.pColorAttachments = &tonemapAttachment;
+
+		commandBuffer.beginRendering(tonemapRendering);
+		BeginDebugLabel(commandBuffer, "PostTonemap");
+		commandBuffer.setViewport(0, viewport);
+		commandBuffer.setScissor(0, scissor);
+		commandBuffer.setCullMode(vk::CullModeFlagBits::eNone);
+		commandBuffer.setFrontFace(vk::FrontFace::eCounterClockwise);
+		commandBuffer.setPolygonModeEXT(vk::PolygonMode::eFill);
+		commandBuffer.setLineWidth(1.0f);
+		commandBuffer.setDepthTestEnable(vk::False);
+		commandBuffer.setDepthWriteEnable(vk::False);
+
+		auto tonemapShader = std::dynamic_pointer_cast<VulkanShader>(m_PostTonemapShader);
+		FS_CORE_ASSERT(tonemapShader, "PostTonemap 不是 Vulkan 的");
+		const PipelineDesc tonemapDesc{
+			.vertexModule   = tonemapShader->module(),
+			.fragmentModule = tonemapShader->module(),
+			.vertexEntry    = tonemapShader->vertexEntry(),
+			.fragmentEntry  = tonemapShader->fragmentEntry(),
+			.vertexStride   = 0,
+			.colorFormat    = vk::Format::eR8G8B8A8Unorm,
+			.depthFormat    = vk::Format::eUndefined
+		};
+		vk::raii::Pipeline& tonemapPipeline =
+			m_PipelineCache->GetOrCreate(tonemapDesc, tonemapShader->vertexInput());
+		commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *tonemapPipeline);
+		commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
+			m_PipelineCache->layout(), k_TextureSet, *m_TextureTableSet, nullptr);
+
+		const PostPushConstants postPush{
+			.frameSlot = frameSlot,
+			.invWidth  = 1.0f / static_cast<float>(extent.width),
+			.invHeight = 1.0f / static_cast<float>(extent.height) };
+		commandBuffer.pushConstants<PostPushConstants>(m_PipelineCache->layout(),
+			vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0, postPush);
+		commandBuffer.draw(3, 1, 0, 0);
+
+		counters.pipelineBinds++;
+		counters.descriptorSetBinds++;
+		counters.pushConstantCalls++;
+
+		EndDebugLabel(commandBuffer);
+		commandBuffer.endRendering();
+
+		// ---- post pass 2:编码空间 FXAA,写交换链 ----
+		transitionSwapImage(commandBuffer, *postLdr.getHandle(),
+			vk::ImageLayout::eColorAttachmentOptimal, vk::ImageLayout::eShaderReadOnlyOptimal,
+			vk::AccessFlagBits::eColorAttachmentWrite, vk::AccessFlagBits::eShaderRead,
+			vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::PipelineStageFlagBits::eFragmentShader,
+			vk::ImageAspectFlagBits::eColor);
+
+		transitionSwapImage(commandBuffer, m_SwapChain.images()[imageIndex],
+			vk::ImageLayout::eUndefined, vk::ImageLayout::eColorAttachmentOptimal,
+			vk::AccessFlagBits::eNone, vk::AccessFlagBits::eColorAttachmentWrite,
+			vk::PipelineStageFlagBits::eTopOfPipe, vk::PipelineStageFlagBits::eColorAttachmentOutput,
+			vk::ImageAspectFlagBits::eColor);
+
+		vk::RenderingAttachmentInfo fxaaAttachment{};
+		fxaaAttachment.imageView = *m_SwapChain.imageView(imageIndex);
+		fxaaAttachment.imageLayout = vk::ImageLayout::eColorAttachmentOptimal;
+		fxaaAttachment.loadOp = vk::AttachmentLoadOp::eDontCare;   // 全屏覆盖
+		fxaaAttachment.storeOp = vk::AttachmentStoreOp::eStore;
+
+		vk::RenderingInfo fxaaRendering{};
+		fxaaRendering.renderArea = vk::Rect2D{ vk::Offset2D{ 0, 0 }, extent };
+		fxaaRendering.layerCount = 1;
+		fxaaRendering.colorAttachmentCount = 1;
+		fxaaRendering.pColorAttachments = &fxaaAttachment;
+
+		commandBuffer.beginRendering(fxaaRendering);
+		BeginDebugLabel(commandBuffer, "PostFxaa");
+		commandBuffer.setViewport(0, viewport);
+		commandBuffer.setScissor(0, scissor);
+		commandBuffer.setCullMode(vk::CullModeFlagBits::eNone);
+		commandBuffer.setFrontFace(vk::FrontFace::eCounterClockwise);
+		commandBuffer.setPolygonModeEXT(vk::PolygonMode::eFill);
+		commandBuffer.setLineWidth(1.0f);
+		commandBuffer.setDepthTestEnable(vk::False);
+		commandBuffer.setDepthWriteEnable(vk::False);
+
+		auto fxaaShader = std::dynamic_pointer_cast<VulkanShader>(m_PostFxaaShader);
+		FS_CORE_ASSERT(fxaaShader, "PostFxaa 不是 Vulkan 的");
+		const PipelineDesc fxaaDesc{
+			.vertexModule   = fxaaShader->module(),
+			.fragmentModule = fxaaShader->module(),
+			.vertexEntry    = fxaaShader->vertexEntry(),
+			.fragmentEntry  = fxaaShader->fragmentEntry(),
+			.vertexStride   = 0,
+			.colorFormat    = m_SwapChain.imageFormat(),
+			.depthFormat    = vk::Format::eUndefined
+		};
+		vk::raii::Pipeline& fxaaPipeline =
+			m_PipelineCache->GetOrCreate(fxaaDesc, fxaaShader->vertexInput());
+		commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *fxaaPipeline);
+		commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
+			m_PipelineCache->layout(), k_TextureSet, *m_TextureTableSet, nullptr);
+		commandBuffer.pushConstants<PostPushConstants>(m_PipelineCache->layout(),
+			vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0, postPush);
+		commandBuffer.draw(3, 1, 0, 0);
+
+		counters.pipelineBinds++;
+		counters.descriptorSetBinds++;
+		counters.pushConstantCalls++;
 
 		EndDebugLabel(commandBuffer);
 		commandBuffer.endRendering();

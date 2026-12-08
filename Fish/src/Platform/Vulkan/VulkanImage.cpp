@@ -14,9 +14,10 @@ namespace Fish {
 		vk::Format ToVkFormat(TextureFormat format)
 		{
 			switch (format) {
-			case TextureFormat::RGBA8_SRGB:  return vk::Format::eR8G8B8A8Srgb;
-			case TextureFormat::RGBA8_UNORM: return vk::Format::eR8G8B8A8Unorm;
-			case TextureFormat::R8_UNORM:    return vk::Format::eR8Unorm;
+			case TextureFormat::RGBA8_SRGB:    return vk::Format::eR8G8B8A8Srgb;
+			case TextureFormat::RGBA8_UNORM:   return vk::Format::eR8G8B8A8Unorm;
+			case TextureFormat::R8_UNORM:      return vk::Format::eR8Unorm;
+			case TextureFormat::RGBA16_SFLOAT: return vk::Format::eR16G16B16A16Sfloat;
 			}
 			throw std::invalid_argument("unknown TextureFormat");
 		}
@@ -73,6 +74,13 @@ namespace Fish {
 			ToVkFormat(desc.format),
 			vk::ImageUsageFlagBits::eDepthStencilAttachment | vk::ImageUsageFlagBits::eSampled,
 			1, desc.layerCount, context);
+	}
+
+	Image::Image(const PostMapDesc& desc, VulkanContext* context)
+	{
+		// usage 由调用方给,默认就是"主 pass 写、post 读"。mip / layer 固定 1。
+		create(vk::Extent2D{ desc.extent.width, desc.extent.height },
+			ToVkFormat(desc.format), desc.usage, 1, 1, context);
 	}
 
 	// 建图、分配显存、建 view。两边的差异全在参数里,这里不分支。

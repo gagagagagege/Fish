@@ -27,6 +27,10 @@ namespace Fish {
 	inline constexpr uint32_t k_ShadowImageBinding          = 2;  // Texture2D<float> shadowMaps[3]
 	inline constexpr uint32_t k_ShadowSamplerBinding        = 3;  // nearest
 	inline constexpr uint32_t k_ShadowSamplerLinearBinding  = 4;  // linear
+	// post 的两张离屏图。每帧槽一个元素,下标是帧槽号。
+	inline constexpr uint32_t k_PostColorImagesBinding      = 5;  // 16F,主 pass 写
+	inline constexpr uint32_t k_PostLdrImagesBinding        = 6;  // UNORM,tonemap 写
+	inline constexpr uint32_t k_PostSamplerBinding          = 7;
 
 	// 两张表的格数上界。实际各取 min(设备 limit, 这个数),见 sampledImageTableSize()
 	// / samplerTableSize()。shader 写的是运行时数组,不带长度 —— 这些数只出现在

@@ -1,9 +1,12 @@
 #pragma once
 
+#include <vulkan/vulkan_raii.hpp>
+
 #include <cstdint>
 
 namespace Fish {
-    // 不用 vk::Extent2D:这个头会给应用层看,不把 vulkan 带出去。
+    // extent 用自己的类型;PostMapDesc 的 usage 直接给 vk 的 flag。
+    // 这个头目前只被 VulkanImage.h 引用,应用层看不到。
     struct ImageExtent
     {
         uint32_t width  = 0;
@@ -14,7 +17,8 @@ namespace Fish {
     {
         RGBA8_SRGB,
         RGBA8_UNORM,
-        R8_UNORM
+        R8_UNORM,
+        RGBA16_SFLOAT
     };
 
     enum class ShadowFormat
@@ -40,5 +44,14 @@ namespace Fish {
         ImageExtent  extent;
         ShadowFormat format;
         uint32_t     layerCount = 1;
+    };
+
+    // 离屏后处理的目标图:主 pass 写颜色,post pass 采样。mip / layer 固定 1。
+    struct PostMapDesc
+    {
+        ImageExtent         extent;
+        TextureFormat       format = TextureFormat::RGBA16_SFLOAT;
+        vk::ImageUsageFlags usage =
+            vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled;
     };
 }

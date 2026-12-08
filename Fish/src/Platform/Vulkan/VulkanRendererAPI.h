@@ -109,6 +109,8 @@ namespace Fish {
 
 		void EnsureBatchBuffer(BatchBuffer& target, uint32_t needed, uint32_t initial);
 		void EnsureTextureTable();
+		void CreatePostImages();
+		void WritePostDescriptors();
 		void RecordBatches(vk::raii::CommandBuffer& commandBuffer, const glm::mat4& viewProjection);
 
 		void EnsureMeshCapacity();
@@ -168,6 +170,14 @@ namespace Fish {
 		vk::raii::Sampler        m_ShadowSamplerNearest = nullptr;
 		vk::raii::Sampler        m_ShadowSamplerLinear  = nullptr;
 		Ref<Shader>              m_ShadowShader;
+		Ref<Shader>              m_PostTonemapShader;
+		Ref<Shader>              m_PostFxaaShader;
+
+		// 离屏后处理目标,每个帧槽一张;swapchain 重建时按新 extent 重建。
+		// 16F 给主 pass 写线性 HDR;UNORM 给 tonemap pass 存手动编码的值。
+		std::vector<Image>       m_PostImages;
+		std::vector<Image>       m_PostLdrImages;
+		vk::raii::Sampler        m_PostSampler = nullptr;
 
 		// 已开始的帧数。只在等过当前帧槽的 fence 之后自增。
 		uint64_t m_FrameNumber = 0;

@@ -12,8 +12,9 @@ namespace Fish {
 
 	// GPU 侧的一张图像:VkImage + 它绑定的显存 + 描述怎么解释它的 view。
 	//
-	// 两种图由 desc 的类型区分,不传 kind —— 参数不同,重载分得开:
-	// TextureDesc 建采样用的色彩图,ShadowMapDesc 建阴影深度图。
+	// 三种图由 desc 的类型区分,不传 kind —— 参数不同,重载分得开:
+	// TextureDesc 建采样用的色彩图,ShadowMapDesc 建阴影深度图,
+	// PostMapDesc 建离屏后处理目标。
 
 	// 交换链的 image 不归这个类管,它们由呈现引擎拥有
 	// 借静态 createView 包一层 view,见 SwapChain::createImageViews。
@@ -23,6 +24,7 @@ namespace Fish {
 		Image() = default;
 		Image(const TextureDesc& desc, VulkanContext* context);
 		Image(const ShadowMapDesc& desc, VulkanContext* context);
+		Image(const PostMapDesc& desc, VulkanContext* context);
 		~Image();
 
 		// TODO: 深度图的 attachment 布局、按层指定 base/levelCount —— 等阴影 pass 接进来再做。
@@ -80,7 +82,7 @@ namespace Fish {
 
 
 	private:
-		//两个构造函数共用的创建步骤:建图、分配显存、建 view
+		//三个构造函数共用的创建步骤:建图、分配显存、建 view
 		void create(vk::Extent2D extent, vk::Format format, vk::ImageUsageFlags usage,
 			uint32_t mipLevels, uint32_t layerCount, VulkanContext* context);
 		void ReleaseMemoryAccounting();

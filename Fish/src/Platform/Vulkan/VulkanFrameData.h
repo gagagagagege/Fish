@@ -64,6 +64,16 @@ namespace Fish {
 	};
 	static_assert(sizeof(PushConstants) == 4, "PushConstants 不是 4 字节");
 
+	// 两个 post pass 共用:帧槽号选数组元素,分辨率倒数给 FXAA 算 texel。
+	// pipeline layout 的 range 按这个大小登记,阴影只写前 4B 也在范围内。
+	struct PostPushConstants
+	{
+		uint32_t frameSlot = 0;
+		float    invWidth  = 0.0f;
+		float    invHeight = 0.0f;
+	};
+	static_assert(sizeof(PostPushConstants) == 12, "PostPushConstants 不是 12 字节");
+
 	// 环形缓冲的起始容量
 	inline constexpr uint32_t k_InitialObjectsPerFrame = 128;
 

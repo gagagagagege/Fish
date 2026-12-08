@@ -107,6 +107,7 @@ namespace Fish {
 
         // Check if the physicalDevice supports the required features
         auto features = physicalDevice.template getFeatures2<vk::PhysicalDeviceFeatures2,
+            vk::PhysicalDeviceVulkan11Features,
             vk::PhysicalDeviceVulkan13Features,
             vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT,
             vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT,
@@ -114,6 +115,8 @@ namespace Fish {
         const vk::PhysicalDeviceDescriptorIndexingFeatures& indexing =
             features.template get<vk::PhysicalDeviceDescriptorIndexingFeatures>();
         bool supportsRequiredFeatures = features.template get<vk::PhysicalDeviceFeatures2>().features.samplerAnisotropy &&
+            // post 的全屏三角形用 SV_VertexID,Slang 生成的 SPIR-V 会声明 DrawParameters
+            features.template get<vk::PhysicalDeviceVulkan11Features>().shaderDrawParameters &&
             features.template get<vk::PhysicalDeviceVulkan13Features>().dynamicRendering &&
             features.template get<vk::PhysicalDeviceVulkan13Features>().synchronization2 &&
             features.template get<vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT>().extendedDynamicState &&
@@ -160,11 +163,13 @@ namespace Fish {
             physicalDevice.getFeatures().pipelineStatisticsQuery;
 
         // query for Vulkan 1.3 features
-        vk::StructureChain<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan13Features,
+        vk::StructureChain<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan11Features,
+            vk::PhysicalDeviceVulkan13Features,
             vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT, vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT,
             vk::PhysicalDeviceDescriptorIndexingFeatures> featureChain = {
             {.features = {.samplerAnisotropy = true,
                           .pipelineStatisticsQuery = pipelineStatisticsSupported}}, // vk::PhysicalDeviceFeatures2
+            {.shaderDrawParameters = true},                              // vk::PhysicalDeviceVulkan11Features
             {.synchronization2 = true, .dynamicRendering = true},        // vk::PhysicalDeviceVulkan13Features
             {.extendedDynamicState = true},                              // vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT
             {.extendedDynamicState3PolygonMode = true},                  // vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT
