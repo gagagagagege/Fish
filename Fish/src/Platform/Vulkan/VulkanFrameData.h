@@ -19,11 +19,15 @@ namespace Fish {
 	{
 		glm::mat4 model;
 		glm::vec4 color;
-		uint32_t  texId;     // 图像表的槽位
-		uint32_t  samplerId; // 采样器表的槽位
+		uint32_t  texId;           // 图像表的槽位
+		uint32_t  samplerId;       // 采样器表的槽位
+		uint32_t  normalTexId;     // 法线贴图槽位,~0u 表示没有
+		uint32_t  normalSamplerId;
+		float     roughness;       // GGX 粗糙度
+		float     metallic;        // 0 电介质,1 金属
 
-		// std140 里 mat4 要 16B 对齐,88 补到 96。glm::mat4 默认 alignof 是 4,
-		// 不写 alignas 它会落在 88,和 shader 那份错开。
+		// std140 里 mat4 要 16B 对齐,104 补到 112。glm::mat4 默认 alignof 是 4,
+		// 不写 alignas 它会落在 104,和 shader 那份错开。
 		alignas(16) glm::mat4 normalMatrix;   // transpose(inverse(mat3(model)))
 	};
 
@@ -34,15 +38,20 @@ namespace Fish {
 	static_assert(offsetof(ObjectUbo, color) == 64, "ObjectUbo.color 不在 offset 64");
 	static_assert(offsetof(ObjectUbo, texId) == 80, "ObjectUbo.texId 不在 offset 80");
 	static_assert(offsetof(ObjectUbo, samplerId) == 84, "ObjectUbo.samplerId 不在 offset 84");
-	static_assert(offsetof(ObjectUbo, normalMatrix) == 96, "ObjectUbo.normalMatrix 不在 offset 96");
-	static_assert(sizeof(ObjectUbo) == 160, "ObjectUbo 不是 160 字节");
+	static_assert(offsetof(ObjectUbo, normalTexId) == 88, "ObjectUbo.normalTexId 不在 offset 88");
+	static_assert(offsetof(ObjectUbo, normalSamplerId) == 92, "ObjectUbo.normalSamplerId 不在 offset 92");
+	static_assert(offsetof(ObjectUbo, roughness) == 96, "ObjectUbo.roughness 不在 offset 96");
+	static_assert(offsetof(ObjectUbo, metallic) == 100, "ObjectUbo.metallic 不在 offset 100");
+	static_assert(offsetof(ObjectUbo, normalMatrix) == 112, "ObjectUbo.normalMatrix 不在 offset 112");
+	static_assert(sizeof(ObjectUbo) == 176, "ObjectUbo 不是 176 字节");
 
 	// 主相机的逐帧数据。set 2 binding 0。
 	struct MainCameraUbo
 	{
 		glm::mat4 viewProj;
+		glm::vec4 cameraPosition;   // xyz = 世界空间相机位置,GGX 的 V 用它
 	};
-	static_assert(sizeof(MainCameraUbo) == 64, "MainCameraUbo 不是 64 字节");
+	static_assert(sizeof(MainCameraUbo) == 80, "MainCameraUbo 不是 80 字节");
 
 	// 三档级联 + 光。set 2 binding 1。字段顺序必须和 lit.slang / shadow.slang 一致。
 	struct alignas(16) LightCascadeUbo
@@ -118,7 +127,10 @@ namespace Fish {
 		void SetStatisticsPending(bool pending) { m_statisticsPending = pending; }
 
 		uint32_t PushObjectUbo(const glm::mat4& model, const glm::vec4& color,
-			uint32_t texId, uint32_t samplerId);
+			uint32_t texId, uint32_t samplerId,
+			uint32_t normalTexId, uint32_t normalSamplerId,
+			float roughness, float metallic);
+
 
 		FrameData(const FrameData&) = delete;
 		FrameData& operator=(const FrameData&) = delete;

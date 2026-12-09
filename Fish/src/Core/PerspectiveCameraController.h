@@ -24,6 +24,9 @@ namespace Fish {
 		void OnUpdate(Timestep ts);
 		void OnEvent(Event& e);
 
+		// 设置初始位姿。控制器每帧用自己缓存的位置/角度,只改 Camera 会被下一帧覆盖。
+		void SetPose(const glm::vec3& position, float yaw, float pitch);
+
 		PerspectiveCamera& GetCamera() { return m_Camera; }
 		const PerspectiveCamera& GetCamera() const { return m_Camera; }
 

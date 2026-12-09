@@ -100,9 +100,13 @@ namespace Fish {
 		// 每帧解析一次。存指针而不是存矩阵,所以相机移动、resize 之后这里取到的
 		// 都是当前值;拷完这份后端就不再碰 Camera 对象。
 		std::vector<glm::mat4> cameraVPs;
+		std::vector<glm::vec3> cameraPositions;
 		cameraVPs.reserve(s_SceneData->Cameras.size());
-		for (const Camera* camera : s_SceneData->Cameras)
+		cameraPositions.reserve(s_SceneData->Cameras.size());
+		for (const Camera* camera : s_SceneData->Cameras) {
 			cameraVPs.push_back(camera->GetViewProjectionMatrix());
+			cameraPositions.push_back(camera->GetPosition());
+		}
 
 		std::array<ShadowCascadeCamera, 3>   shadowCascades{};
 		std::array<std::vector<uint32_t>, 3> shadowLists;
@@ -117,7 +121,7 @@ namespace Fish {
 		}
 
 		s_RendererAPI->DrawFrame(s_DrawQueue, s_SceneData->CurrentLight,
-			cameraVPs, s_SceneData->PassCameras, shadowCascades, shadowLists);
+			cameraVPs, cameraPositions, s_SceneData->PassCameras, shadowCascades, shadowLists);
 		s_DrawQueue.clear();
 	}
 
@@ -190,7 +194,7 @@ namespace Fish {
 	}
 
 	Ref<Texture2D> Renderer::CreateTexture2D(const std::string& path,
-		bool generateMipmaps)
+		bool generateMipmaps, TextureFormat format)
 	{
 		auto* vulkan = dynamic_cast<VulkanRendererAPI*>(s_RendererAPI);
 		FS_CORE_ASSERT(vulkan, "CreateTexture2D 需要 Vulkan 后端");
@@ -199,7 +203,7 @@ namespace Fish {
 
 		// 后端指针要传进去 —— 贴图析构时由它把槽位收回去。
 		auto texture = std::make_shared<VulkanTexture2D>(vulkan->m_DeviceContext.get(),
-			vulkan->m_TransientPool, vulkan, path, generateMipmaps);
+			vulkan->m_TransientPool, vulkan, path, generateMipmaps, format);
 
 		// 槽位由后端发号,应用层不管 —— 也就没有"槽位撞了"和"登记得太晚"两种错。
 		const VulkanRendererAPI::BindlessTextureIndices indices =

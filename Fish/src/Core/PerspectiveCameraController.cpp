@@ -11,7 +11,7 @@
 #include <cmath>
 
 namespace {
-	constexpr float k_MoveSpeed        = 5.0f;    // 世界单位/秒
+	constexpr float k_MoveSpeed        = 6.0f;    // 世界单位/秒(原 5.0,快 1.2 倍)
 	constexpr float k_MouseSensitivity = 0.15f;  // 度/像素
 	constexpr float k_FovSpeed         = 60.0f;  // 度/秒
 	constexpr float k_MinFov           = 10.0f;
@@ -27,6 +27,15 @@ namespace Fish {
 		: m_AspectRatio(aspectRatio), m_Fov(fovy), m_Near(zNear), m_Far(zFar),
 		  m_Camera(m_Position, 0.0f, 0.0f, fovy, aspectRatio, zNear, zFar)
 	{}
+
+	void PerspectiveCameraController::SetPose(const glm::vec3& position, float yaw, float pitch)
+	{
+		m_Position = position;
+		m_Yaw      = yaw;
+		m_Pitch    = std::clamp(pitch, -k_MaxPitch, k_MaxPitch);
+		m_Camera.SetPosition(m_Position);
+		m_Camera.SetYawPitch(m_Yaw, m_Pitch);
+	}
 
 	void PerspectiveCameraController::OnUpdate(Timestep ts)
 	{

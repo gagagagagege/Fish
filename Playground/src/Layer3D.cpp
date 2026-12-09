@@ -23,6 +23,9 @@ Layer3D::Layer3D()
 	// 层数后端按图片尺寸算,这里只说要 mip。
 	m_CheckerTexture = Fish::Renderer::CreateTexture2D(
 		"Playground/assets/textures/Checkerboard.png", true);
+	// 法线是数据不是颜色,必须走 UNORM;8x8 格和棋盘格对齐。
+	m_NormalTexture = Fish::Renderer::CreateTexture2D(
+		"Playground/assets/textures/TileNormal.png", true, Fish::TextureFormat::RGBA8_UNORM);
 
 	// 1×1×1,中心在原点,y 从 -0.5 到 0.5。
 	m_CubeScene = Fish::ImportScene("Playground/assets/models/cube.obj", m_LitShader);
@@ -64,6 +67,8 @@ void Layer3D::OnUpdate(Fish::Timestep ts)
 		.color       = m_GroundColor,
 		.textureSlot = m_CheckerTexture->GetBindlessIndex(),
 		.samplerSlot = m_CheckerTexture->GetSamplerIndex(),
+		.normalmap_slot       = m_NormalTexture->GetBindlessIndex(),
+		.normalmapSamplerSlot = m_NormalTexture->GetSamplerIndex(),
 		.castsShadow = false,
 		.shader      = m_LitShader });
 

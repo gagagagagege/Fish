@@ -38,6 +38,7 @@ namespace Fish {
 		virtual void WaitIdle() override;
 		virtual void DrawFrame(const std::vector<Instance>& items, const Light& light,
 			const std::vector<glm::mat4>& cameraVPs,
+			const std::vector<glm::vec3>& cameraPositions,
 			const std::array<CameraId, k_RenderPassCount>& passCameras,
 			const std::array<ShadowCascadeCamera, 3>& shadowCascades,
 			const std::array<std::vector<uint32_t>, 3>& shadowLists) override;

@@ -1,7 +1,22 @@
 #pragma once
 #include"Core/macro.h"
 
+#include <cstdint>
+
 namespace Fish {
+	// 贴图存储格式。放在引擎层是因为 CreateTexture2D 要让应用层选格式;
+	// 枚举值本身和 Vulkan 无关,后端创建 Image 时才映射成 vk::Format。
+	enum class TextureFormat
+	{
+		RGBA8_SRGB,
+		RGBA8_UNORM,
+		R8_UNORM,
+		RGBA16_SFLOAT
+	};
+
+	// 没有这张贴图。和 Vulkan 层的 k_InvalidBindlessIndex 同值,shader 里判 0xFFFFFFFF。
+	inline constexpr uint32_t k_InvalidTextureSlot = ~0u;
+
 	class Texture
 	{
 	public:

@@ -47,8 +47,9 @@ namespace Fish {
 		static Ref<IndexBuffer>  CreateIndexBuffer(const uint32_t* indices, uint32_t count);
 
 		// generateMipmaps = true 时按图片尺寸生成到 1×1 的整条链。
+		// 法线/粗糙度这类数据贴图要传 RGBA8_UNORM,走 sRGB 会被 gamma 解码。
 		static Ref<Texture2D>    CreateTexture2D(const std::string& path,
-			bool generateMipmaps = false);
+			bool generateMipmaps = false, TextureFormat format = TextureFormat::RGBA8_SRGB);
 
 		static void SetClearColor(const glm::vec4& color);
 

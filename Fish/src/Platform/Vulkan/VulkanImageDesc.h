@@ -2,24 +2,19 @@
 
 #include <vulkan/vulkan_raii.hpp>
 
+#include "Renderer/Texture.h"
+
 #include <cstdint>
 
 namespace Fish {
     // extent 用自己的类型;PostMapDesc 的 usage 直接给 vk 的 flag。
-    // 这个头目前只被 VulkanImage.h 引用,应用层看不到。
     struct ImageExtent
     {
         uint32_t width  = 0;
         uint32_t height = 0;
     };
 
-    enum class TextureFormat
-    {
-        RGBA8_SRGB,
-        RGBA8_UNORM,
-        R8_UNORM,
-        RGBA16_SFLOAT
-    };
+    // TextureFormat 在 Renderer/Texture.h —— 应用层创建贴图时要选它。
 
     enum class ShadowFormat
     {

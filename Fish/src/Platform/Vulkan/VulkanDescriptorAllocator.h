@@ -36,7 +36,7 @@ namespace Fish {
 	// / samplerTableSize()。shader 写的是运行时数组,不带长度 —— 这些数只出现在
 	// layout 里,不用和 shader 对齐(以前 64 要在两处手工对齐)。
 	inline constexpr uint32_t k_MaxBindlessTextures = 4096;
-	inline constexpr uint32_t k_MaxBindlessSamplers = 256;
+	inline constexpr uint32_t k_MaxBindlessSamplers = 4096;
 
 	inline constexpr uint32_t k_DescriptorSetBudget = 128;
 

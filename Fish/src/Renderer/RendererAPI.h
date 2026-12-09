@@ -95,6 +95,7 @@ namespace Fish {
 		// 非纯虚是为了待删的 OpenGLRendererAPI 还能实例化。
 		virtual void DrawFrame(const std::vector<Instance>& items, const Light& light,
 			const std::vector<glm::mat4>& cameraVPs,
+			const std::vector<glm::vec3>& cameraPositions,
 			const std::array<CameraId, k_RenderPassCount>& passCameras,
 			const std::array<ShadowCascadeCamera, 3>& shadowCascades,
 			const std::array<std::vector<uint32_t>, 3>& shadowLists)
@@ -102,6 +103,7 @@ namespace Fish {
 			(void)items;
 			(void)light;
 			(void)cameraVPs;
+			(void)cameraPositions;
 			(void)passCameras;
 			(void)shadowCascades;
 			(void)shadowLists;

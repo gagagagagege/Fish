@@ -20,7 +20,7 @@ namespace Fish {
 		texture() = default;
 		// true 时按图片尺寸生成到 1×1 的整条链;false 时只留第 0 层。
 		static texture loadFromFile(VulkanContext* context, CommandPool& transientPool, const char* path,
-			bool generateMipmaps = false);
+			bool generateMipmaps = false, TextureFormat format = TextureFormat::RGBA8_SRGB);
 
 		Image&               getImage() { return m_image; }
 		// VulkanTexture2D::GetWidth() 是 const 的,而 texture 挂在它身上 ——

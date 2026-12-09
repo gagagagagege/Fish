@@ -59,6 +59,16 @@ namespace Fish {
 			return cameraVPs[id];
 		}
 
+		// 和 ResolvePassVP 同一次查表。无效 id 时 ResolvePassVP 已经断言过,这里给 0。
+		glm::vec3 ResolvePassCameraPosition(const std::vector<glm::vec3>& cameraPositions,
+			const std::array<CameraId, k_RenderPassCount>& passCameras, RenderPass pass)
+		{
+			const CameraId id = passCameras[static_cast<size_t>(pass)];
+			if (id == k_InvalidCameraId || id >= cameraPositions.size())
+				return glm::vec3(0.0f);
+			return cameraPositions[id];
+		}
+
 		void AppendShapeVertices(std::vector<BatchVertex>& out, const DrawBatch& batch)
 		{
 			auto emit = [&](const float local[2], const float uv[2]) {
@@ -872,6 +882,7 @@ namespace Fish {
 	//TODO: item循环里的dynamic_cast
 	void VulkanRendererAPI::DrawFrame(const std::vector<Instance>& items, const Light& light,
 		const std::vector<glm::mat4>& cameraVPs,
+		const std::vector<glm::vec3>& cameraPositions,
 		const std::array<CameraId, k_RenderPassCount>& passCameras,
 		const std::array<ShadowCascadeCamera, 3>& shadowCascades,
 		const std::array<std::vector<uint32_t>, 3>& shadowLists)
@@ -1040,6 +1051,8 @@ namespace Fish {
 		// 每帧的相机/级联 UBO。必须在这个帧槽的 fence 等过之后写。
 		MainCameraUbo mainCameraUbo{};
 		mainCameraUbo.viewProj = mainVP;
+		mainCameraUbo.cameraPosition = glm::vec4(
+			ResolvePassCameraPosition(cameraPositions, passCameras, RenderPass::Main), 0.0f);
 
 		LightCascadeUbo lightCascadeUbo{};
 		for (uint32_t i = 0; i < 3; ++i) {
@@ -1146,7 +1159,9 @@ namespace Fish {
 					const Mesh& mesh = m_Meshes[instance.meshId];
 
 					const uint32_t dynamicOffset = frame.PushObjectUbo(instance.transform,
-						instance.color, instance.textureSlot, instance.samplerSlot);
+						instance.color, instance.textureSlot, instance.samplerSlot,
+						instance.normalmap_slot, instance.normalmapSamplerSlot,
+						instance.roughness, instance.metallic);
 					commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
 						m_PipelineCache->layout(), k_ObjectUboSet, *frame.descriptorSet(), dynamicOffset);
 					counters.descriptorSetBinds++;
@@ -1300,7 +1315,9 @@ namespace Fish {
 			}
 
 			const uint32_t dynamicOffset = frame.PushObjectUbo(instance.transform, instance.color,
-				instance.textureSlot, instance.samplerSlot);
+				instance.textureSlot, instance.samplerSlot,
+				instance.normalmap_slot, instance.normalmapSamplerSlot,
+				instance.roughness, instance.metallic);
 			commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
 				m_PipelineCache->layout(), k_ObjectUboSet, *frame.descriptorSet(), dynamicOffset);
 			counters.descriptorSetBinds++;
