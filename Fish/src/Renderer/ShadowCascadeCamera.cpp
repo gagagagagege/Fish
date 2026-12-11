@@ -73,11 +73,15 @@ namespace Fish {
 		const glm::vec3 lightDir = glm::normalize(lightDirection);
 		const glm::vec3 up = std::abs(lightDir.y) > 0.99f ? glm::vec3(0.0f, 0.0f, 1.0f)
 														 : glm::vec3(0.0f, 1.0f, 0.0f);
-		const glm::vec3 eye = m_Center - lightDir * (m_Radius + margin);
+		// 沿光方向把光盒的上游延长:切片外、但影子会投进来的投射者(例如高墙)
+		// 必须进光盒,否则会被 CullShadowCasters 和光栅化一起裁掉。
+		// x/y 不变,所以 texel 尺寸不变;只增加深度范围。
+		constexpr float k_CasterExtension = 100.0f;
+		const glm::vec3 eye = m_Center - lightDir * (m_Radius + margin + k_CasterExtension);
 
 		const glm::mat4 lightView = glm::lookAt(eye, m_Center, up);
 		glm::mat4 lightProj = glm::ortho(-m_Radius, m_Radius, -m_Radius, m_Radius,
-			margin, 2.0f * m_Radius + margin);
+			margin, 2.0f * m_Radius + margin + k_CasterExtension);
 
 		// 纹素吸附:把一个世界参考点的 NDC 量化到纹素网格，再补回投影平移。
 		// 不吸附的话，相机平移时阴影边缘会随纹素网格滑动而爬行。

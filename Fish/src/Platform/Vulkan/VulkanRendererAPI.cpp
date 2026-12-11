@@ -1103,8 +1103,9 @@ namespace Fish {
 			counters.pipelineBinds++;
 
 			// 阴影相机不乘 k_FlipY,Vulkan 的 y 向下把绕序翻了一次 —— 主 pass 的
-			// 正面在这里是 CW。剔正面,写进深度的是背面,压掉大部分自阴影。
-			commandBuffer.setCullMode(vk::CullModeFlagBits::eFront);
+			// 正面在这里是 CW。写正面深度:墙有 2m 厚,用背面深度会让阴影离开墙根。
+			// 自阴影改由 lit.slang 的法线偏移压。
+			commandBuffer.setCullMode(vk::CullModeFlagBits::eBack);
 			commandBuffer.setFrontFace(vk::FrontFace::eClockwise);
 			commandBuffer.setPolygonModeEXT(vk::PolygonMode::eFill);
 			commandBuffer.setLineWidth(1.0f);

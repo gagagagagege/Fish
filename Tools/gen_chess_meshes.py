@@ -1,0 +1,158 @@
+# 生成 50 个国际象棋棋子变体。全部程序生成,输出 Playground/assets/models/chess/*.obj。
+# pawn x10, rook x8, knight x8, bishop x8, queen x8, king x8 = 50。
+# 32 段旋转体 + 封闭顶/底,避免背面剔除后看见内部。
+
+import math
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gen_town_meshes as g
+
+g.OUT_DIR = "Playground/assets/models/chess"
+
+Obj = g.Obj
+add_box = g.add_box
+add_lathe = g.add_lathe
+add_sphere = g.add_sphere
+
+SEG = 32
+SPH = 20
+RING = 14
+
+
+def base(obj, r):
+    """三步底座,顶面封闭;返回顶面高度。"""
+    add_lathe(obj, [(0.0, r * 1.18), (0.08, r * 1.18), (0.10, r * 1.02),
+                    (0.14, r * 1.08), (0.18, r * 0.88)],
+              SEG, 1.0, cap_bottom=True, cap_top=True)
+    return 0.18
+
+
+def pawn(i):
+    obj = Obj()
+    h = 0.90 + 0.045 * i
+    br = 0.38 + 0.008 * i
+    sr = 0.17 + 0.004 * i
+    y0 = base(obj, br)
+    add_lathe(obj, [(y0, sr * 1.35), (y0 + 0.04, sr * 1.50),
+                    (h * 0.62, sr), (h * 0.70, sr * 1.45),
+                    (h * 0.78, sr * 0.95), (h * 0.84, sr * 1.10)],
+              SEG, 1.0, cap_bottom=False, cap_top=True)
+    ball = 0.15 + 0.005 * i
+    add_sphere(obj, (0.0, h * 0.84 + ball, 0.0), ball, SPH, RING, 1.0)
+    return obj
+
+
+def rook(i):
+    obj = Obj()
+    h = 1.10 + 0.035 * i
+    r = 0.33 + 0.007 * i
+    y0 = base(obj, r * 1.15)
+    add_lathe(obj, [(y0, r), (h * 0.72, r * 0.95),
+                    (h * 0.80, r * 1.12), (h * 0.90, r * 1.12)],
+              SEG, 1.0, cap_bottom=False, cap_top=True)
+    n = 4 + (i % 3) * 2
+    for k in range(n):
+        a = 2.0 * math.pi * k / n
+        x = r * 1.10 * math.cos(a)
+        z = r * 1.10 * math.sin(a)
+        add_box(obj, (x, h * 0.95, z), (0.13, 0.20, 0.13), 1.0)
+    return obj
+
+
+def knight(i):
+    obj = Obj()
+    h = 1.20 + 0.04 * i
+    r = 0.35 + 0.007 * i
+    y0 = base(obj, r * 1.12)
+    add_lathe(obj, [(y0, r), (h * 0.42, r * 0.55), (h * 0.58, r * 0.42)],
+              SEG, 1.0, cap_bottom=False, cap_top=True)
+    hy = h * 0.72
+    hz = r * 0.55
+    add_sphere(obj, (0.0, hy, hz), r * 0.55, SPH, RING, 1.0)
+    add_box(obj, (0.0, hy - 0.04, hz + r * 0.55),
+            (r * 0.55, r * 0.55, r * 0.90), 1.0)
+    for s in (-1.0, 1.0):
+        add_box(obj, (s * r * 0.22, hy + r * 0.45, hz - r * 0.25),
+                (r * 0.15, r * 0.35, r * 0.15), 1.0)
+    for k in range(4):
+        add_sphere(obj, (0.0, hy + 0.05 - 0.09 * k, hz - r * 0.55 - 0.05 * k),
+                   r * 0.16, 12, 8, 1.0)
+    return obj
+
+
+def bishop(i):
+    obj = Obj()
+    h = 1.20 + 0.035 * i
+    r = 0.31 + 0.006 * i
+    y0 = base(obj, r * 1.15)
+    add_lathe(obj, [(y0, r), (h * 0.52, r * 0.48), (h * 0.60, r * 0.58),
+                    (h * 0.74, r * 0.50)],
+              SEG, 1.0, cap_bottom=False, cap_top=False)
+    add_lathe(obj, [(h * 0.74, r * 0.50), (h * 0.92, r * 0.34),
+                    (h * 1.08, r * 0.10)],
+              SEG, 1.0, cap_bottom=True, cap_top=True)
+    add_sphere(obj, (0.0, h * 1.12, 0.0), 0.09, 12, 8, 1.0)
+    return obj
+
+
+def queen(i):
+    obj = Obj()
+    h = 1.40 + 0.035 * i
+    r = 0.35 + 0.006 * i
+    y0 = base(obj, r * 1.15)
+    add_lathe(obj, [(y0, r), (h * 0.52, r * 0.48), (h * 0.62, r * 0.60),
+                    (h * 0.76, r * 0.46)],
+              SEG, 1.0, cap_bottom=False, cap_top=False)
+    add_lathe(obj, [(h * 0.76, r * 0.46), (h * 0.82, r * 0.58),
+                    (h * 0.88, r * 0.58), (h * 0.92, r * 0.45)],
+              SEG, 1.0, cap_bottom=True, cap_top=True)
+    n = 5 + (i % 3)
+    for k in range(n):
+        a = 2.0 * math.pi * k / n
+        add_sphere(obj, (r * 0.52 * math.cos(a), h * 0.95,
+                         r * 0.52 * math.sin(a)), 0.065, 10, 8, 1.0)
+    add_sphere(obj, (0.0, h * 1.00, 0.0), 0.11, 12, 8, 1.0)
+    return obj
+
+
+def king(i):
+    obj = Obj()
+    h = 1.55 + 0.035 * i
+    r = 0.37 + 0.006 * i
+    y0 = base(obj, r * 1.15)
+    add_lathe(obj, [(y0, r), (h * 0.52, r * 0.50), (h * 0.62, r * 0.62),
+                    (h * 0.76, r * 0.48)],
+              SEG, 1.0, cap_bottom=False, cap_top=False)
+    add_lathe(obj, [(h * 0.76, r * 0.48), (h * 0.82, r * 0.60),
+                    (h * 0.88, r * 0.60), (h * 0.92, r * 0.46)],
+              SEG, 1.0, cap_bottom=True, cap_top=True)
+    add_box(obj, (0.0, h * 0.96, 0.0), (0.10, 0.06, 0.10), 1.0)
+    add_box(obj, (0.0, h * 1.08, 0.0), (0.055, 0.28, 0.055), 1.0)
+    add_box(obj, (0.0, h * 1.13, 0.0), (0.22, 0.055, 0.055), 1.0)
+    return obj
+
+
+def main():
+    pieces = []
+    for i in range(10):
+        pieces.append(("pawn", pawn(i)))
+    for i in range(8):
+        pieces.append(("rook", rook(i)))
+    for i in range(8):
+        pieces.append(("knight", knight(i)))
+    for i in range(8):
+        pieces.append(("bishop", bishop(i)))
+    for i in range(8):
+        pieces.append(("queen", queen(i)))
+    for i in range(8):
+        pieces.append(("king", king(i)))
+
+    for idx, (kind, obj) in enumerate(pieces):
+        obj.write("chess_%02d" % idx, "%s %d" % (kind, idx))
+    print("pieces", len(pieces), "output", g.OUT_DIR)
+
+
+if __name__ == "__main__":
+    main()

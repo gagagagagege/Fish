@@ -43,6 +43,9 @@ namespace Fish {
 		static MeshId CreateMesh(const MeshVertex* vertices, uint32_t vertexCount,
 			const uint32_t* indices, uint32_t indexCount);
 
+		// mesh 的局部空间 AABB。后端不知道时返回 false。
+		static bool GetMeshBounds(MeshId id, glm::vec3& outMin, glm::vec3& outMax);
+
 		static Ref<VertexBuffer> CreateVertexBuffer(const void* data, size_t size, uint32_t stride);
 		static Ref<IndexBuffer>  CreateIndexBuffer(const uint32_t* indices, uint32_t count);
 

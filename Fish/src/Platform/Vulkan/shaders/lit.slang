@@ -102,9 +102,8 @@ float PCF_Linear2x2(int index, float2 uv, float ref) {
 // 法线偏移后投到指定级联,再按该档的核做 PCF。
 float EvaluateCascade(int index, float3 worldPos, float3 N, float c) {
     const float worldTexel = lightCascade.texelSizes[index];
-    // 封闭几何靠阴影 pass 的背面深度压 acne,法线偏移先设为 0。
-    // 以后遇到薄片/开放网格再从这里加回来。
-    const float offset = 0.0 * worldTexel * sqrt(1.0 - c * c) / c;
+    // 阴影 pass 写正面深度;自阴影靠法线偏移压:把接收点沿法线推出表面。
+    const float offset = 1.0 * worldTexel * sqrt(1.0 - c * c) / c;
     const float3 shadowWorld = worldPos + N * offset;
 
     const float4 clip = mul(lightCascade.cascadeVP[index], float4(shadowWorld, 1.0));

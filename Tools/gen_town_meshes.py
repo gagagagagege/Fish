@@ -162,9 +162,9 @@ def add_lathe(obj, profile, segments, tile, cap_bottom=True, cap_top=True):
             uv0 = (0.5 + 0.5 * math.cos(a0), 0.5 + 0.5 * math.sin(a0))
             uv1 = (0.5 + 0.5 * math.cos(a1), 0.5 + 0.5 * math.sin(a1))
             if up:
-                obj.tri((c, p0, p1), (uv_c, uv0, uv1), (n, n, n))
-            else:
                 obj.tri((c, p1, p0), (uv_c, uv1, uv0), (n, n, n))
+            else:
+                obj.tri((c, p0, p1), (uv_c, uv0, uv1), (n, n, n))
 
     if cap_bottom:
         cap(profile[0][0], profile[0][1], False)
@@ -237,7 +237,7 @@ def add_ring_prism(obj, r_in, r_out, height, segments, tile, y0=0.0):
                  ((0, 1, 0),) * 4, (0, 1, 0))
 
 
-def add_arch(obj, r_in, r_out, depth, segments, tile):
+def add_arch(obj, r_in, r_out, depth, segments, tile, offset=(0.0, 0.0, 0.0)):
     """半圆拱,横跨在 XY 平面,厚度沿 Z。原点在起拱线中点。"""
     for i in range(segments):
         a0 = math.pi * i / segments
@@ -246,7 +246,9 @@ def add_arch(obj, r_in, r_out, depth, segments, tile):
         cm, sm = math.cos(am), math.sin(am)
 
         def pt(r, a, z):
-            return (r * math.cos(a), r * math.sin(a), z)
+            return (offset[0] + r * math.cos(a),
+                    offset[1] + r * math.sin(a),
+                    offset[2] + z)
 
         of0, of1 = pt(r_out, a0, -depth / 2), pt(r_out, a1, -depth / 2)
         of2, of3 = pt(r_out, a1, depth / 2), pt(r_out, a0, depth / 2)
@@ -273,8 +275,10 @@ def add_arch(obj, r_in, r_out, depth, segments, tile):
 
     def end_cap(a, expected):
         c, s = math.cos(a), math.sin(a)
-        p = [(r_out * c, r_out * s, -depth / 2), (r_out * c, r_out * s, depth / 2),
-             (r_in * c, r_in * s, depth / 2), (r_in * c, r_in * s, -depth / 2)]
+        p = [(offset[0] + r_out * c, offset[1] + r_out * s, offset[2] - depth / 2),
+             (offset[0] + r_out * c, offset[1] + r_out * s, offset[2] + depth / 2),
+             (offset[0] + r_in * c, offset[1] + r_in * s, offset[2] + depth / 2),
+             (offset[0] + r_in * c, offset[1] + r_in * s, offset[2] - depth / 2)]
         uv = [(0, 0), (depth / tile, 0), (depth / tile, (r_out - r_in) / tile),
               (0, (r_out - r_in) / tile)]
         obj.poly(p, uv, (expected,) * 4, expected)
@@ -324,8 +328,8 @@ def add_gable_roof(obj, width, depth, height, tile, overhang=0.35):
 
 def ground():
     obj = Obj()
-    add_box(obj, (0, -0.01, 0), (280.0, 0.02, 280.0), 2.5)
-    obj.write("ground", "地面 280 x 280")
+    add_box(obj, (0, -0.01, 0), (340.0, 0.02, 340.0), 2.5)
+    obj.write("ground", "地面 340 x 340")
 
 
 def plaza_slab():
@@ -509,9 +513,72 @@ def planter():
 
 def pot():
     obj = Obj()
-    add_lathe(obj, [(0.0, 0.16), (0.10, 0.26), (0.42, 0.30), (0.52, 0.20),
-                    (0.60, 0.23)], 14, 0.6)
-    obj.write("pot", "陶罐 r0.3 h0.6")
+    segments = 16
+    tile = 0.6
+
+    # 外壁:底部到罐口,罐口不封顶。
+    outer = [(0.0, 0.15), (0.08, 0.25), (0.36, 0.30),
+             (0.50, 0.24), (0.60, 0.22), (0.64, 0.24)]
+    add_lathe(obj, outer, segments, tile, cap_bottom=True, cap_top=False)
+
+    # 内壁:从罐口往下,法线朝轴心。
+    inner = [(0.12, 0.19), (0.55, 0.205), (0.64, 0.205)]
+    rings = []
+    for y, r in inner:
+        rings.append([(r * math.cos(2 * math.pi * i / segments), y,
+                       r * math.sin(2 * math.pi * i / segments))
+                      for i in range(segments + 1)])
+
+    for j in range(len(inner) - 1):
+        y0, r0 = inner[j]
+        y1, r1 = inner[j + 1]
+        slope = (r0 - r1) / max(y1 - y0, 1e-6)
+        for i in range(segments):
+            a0 = 2 * math.pi * i / segments
+            a1 = 2 * math.pi * (i + 1) / segments
+            am = 0.5 * (a0 + a1)
+            n0 = unit((-math.cos(a0), -slope, -math.sin(a0)))
+            n1 = unit((-math.cos(a1), -slope, -math.sin(a1)))
+            expected = unit((-math.cos(am), -slope, -math.sin(am)))
+            p0, p1 = rings[j][i], rings[j][i + 1]
+            p2, p3 = rings[j + 1][i + 1], rings[j + 1][i]
+            u0, u1 = a0 * r0 / tile, a1 * r0 / tile
+            u0t, u1t = a0 * r1 / tile, a1 * r1 / tile
+            obj.poly((p0, p3, p2, p1),
+                     ((u0, y0 / tile), (u0t, y1 / tile),
+                      (u1t, y1 / tile), (u1, y0 / tile)),
+                     (n0, n0, n1, n1), expected)
+
+    # 罐口环:连接外壁 r=0.24 和内壁 r=0.205。
+    y = 0.64
+    r_out, r_in = 0.24, 0.205
+    for i in range(segments):
+        a0 = 2 * math.pi * i / segments
+        a1 = 2 * math.pi * (i + 1) / segments
+        p0 = (r_out * math.cos(a0), y, r_out * math.sin(a0))
+        p1 = (r_out * math.cos(a1), y, r_out * math.sin(a1))
+        p2 = (r_in * math.cos(a1), y, r_in * math.sin(a1))
+        p3 = (r_in * math.cos(a0), y, r_in * math.sin(a0))
+        obj.poly((p0, p1, p2, p3),
+                 ((p0[0] / tile, p0[2] / tile), (p1[0] / tile, p1[2] / tile),
+                  (p2[0] / tile, p2[2] / tile), (p3[0] / tile, p3[2] / tile)),
+                 ((0, 1, 0),) * 4, (0, 1, 0))
+
+    # 内底:朝上的圆盘。
+    y = 0.12
+    r = 0.19
+    c = (0.0, y, 0.0)
+    for i in range(segments):
+        a0 = 2 * math.pi * i / segments
+        a1 = 2 * math.pi * (i + 1) / segments
+        p0 = (r * math.cos(a0), y, r * math.sin(a0))
+        p1 = (r * math.cos(a1), y, r * math.sin(a1))
+        obj.poly((c, p0, p1),
+                 ((0.5, 0.5), (0.5 + 0.5 * math.cos(a0), 0.5 + 0.5 * math.sin(a0)),
+                  (0.5 + 0.5 * math.cos(a1), 0.5 + 0.5 * math.sin(a1))),
+                 ((0, 1, 0),) * 3, (0, 1, 0))
+
+    obj.write("pot", "空心陶罐 r0.3 h0.64")
 
 
 def sack():
@@ -533,6 +600,93 @@ def low_wall():
     add_box(obj, (0, 0.50, 0), (2.4, 1.0, 0.35), 1.5)
     add_box(obj, (0, 1.03, 0), (2.55, 0.06, 0.45), 1.5, 0.3)
     obj.write("low_wall", "矮墙 2.4 x 1.0")
+
+
+def city_wall():
+    obj = Obj()
+    h = 27.0
+    add_box(obj, (0, h / 2, 0), (4.0, h, 0.8), 1.5)
+    add_box(obj, (0, 0.60, 0), (4.3, 1.2, 1.1), 1.5, 0.2)
+    add_box(obj, (0, h + 0.60, 0), (4.0, 1.2, 0.8), 1.5, 0.4)
+    for x in (-1.6, -0.8, 0.0, 0.8, 1.6):
+        add_box(obj, (x, h + 1.50, 0), (0.55, 0.6, 0.55), 1.5, 0.6 + 0.1 * x)
+    obj.write("city_wall", "城墙 4 x 27,带垛口")
+
+
+def city_gate():
+    obj = Obj()
+    # 两座塔
+    for sx in (-1, 1):
+        add_box(obj, (sx * 15.0, 16.0, 0), (9.0, 32.0, 12.0), 1.5)
+        add_box(obj, (sx * 15.0, 0.60, 0), (9.4, 1.2, 12.4), 1.5, 0.2)
+        for dx in (-3.0, -1.0, 1.0, 3.0):
+            add_box(obj, (sx * 15.0 + dx, 32.6, 0), (1.1, 1.2, 12.0), 1.5, 0.3)
+    # 门洞上方过梁
+    add_box(obj, (0, 26.0, 0), (21.0, 12.0, 12.0), 1.5)
+    for dx in (-8.0, -4.0, 0.0, 4.0, 8.0):
+        add_box(obj, (dx, 32.6, 0), (1.1, 1.2, 12.0), 1.5, 0.4)
+    # 正面拱圈
+    add_arch(obj, 10.5, 13.5, 1.6, 24, 1.5, (0.0, 20.0, 6.1))
+    obj.write("city_gate", "城门 39 x 32,拱洞宽21")
+
+
+def rock():
+    obj = Obj()
+    add_sphere(obj, (0.0, 0.45, 0.0), 0.85, 12, 8, 1.5)
+    add_sphere(obj, (0.55, 0.30, 0.20), 0.55, 10, 7, 1.5)
+    add_sphere(obj, (-0.50, 0.28, -0.25), 0.45, 10, 7, 1.5)
+    obj.write("rock", "岩石 3 球")
+
+
+def cart():
+    obj = Obj()
+    add_box(obj, (0, 0.55, 0), (1.8, 0.18, 1.0), 1.0)
+    add_box(obj, (0, 0.85, 0.45), (1.8, 0.45, 0.08), 1.0)
+    add_box(obj, (0, 0.85, -0.45), (1.8, 0.45, 0.08), 1.0)
+    for x in (-0.65, 0.65):
+        add_box(obj, (x, 0.32, 0), (0.12, 0.64, 0.64), 1.0)
+    add_box(obj, (1.10, 0.45, 0), (0.8, 0.08, 0.08), 1.0)
+    obj.write("cart", "木车 1.8")
+
+
+def haystack():
+    obj = Obj()
+    add_lathe(obj, [(0.0, 1.30), (1.10, 0.95), (1.55, 0.45), (1.75, 0.05)],
+              14, 1.2, cap_bottom=True, cap_top=True)
+    obj.write("haystack", "草垛 r1.3 h1.75")
+
+
+def fence():
+    obj = Obj()
+    length = 2.0
+    for x in (-length / 2 + 0.05, length / 2 - 0.05):
+        add_box(obj, (x, 0.60, 0), (0.08, 1.20, 0.08), 1.0, 0.05)
+    for y in (0.35, 1.05):
+        add_box(obj, (0, y, 0), (length, 0.06, 0.05), 1.0, 0.1)
+    for i in range(6):
+        x = -0.75 + 0.30 * i
+        add_box(obj, (x, 0.70, 0), (0.035, 0.95, 0.035), 1.0, 0.2 + 0.03 * i)
+    obj.write("fence", "铁栅栏 2.0")
+
+
+def statue():
+    # 石基座
+    obj = Obj()
+    add_box(obj, (0, 0.10, 0), (2.00, 0.20, 2.00), 1.5)
+    add_box(obj, (0, 0.55, 0), (1.40, 0.70, 1.40), 1.5, 0.2)
+    add_box(obj, (0, 0.95, 0), (1.70, 0.10, 1.70), 1.5, 0.4)
+    obj.write("statue_pedestal", "雕像基座 2.0")
+
+    # 人物,原点在基座顶面(局部 y=0)
+    obj = Obj()
+    add_lathe(obj, [(0.0, 0.52), (0.10, 0.42), (1.10, 0.30),
+                    (1.75, 0.36), (1.95, 0.28)], 16, 1.0)
+    add_sphere(obj, (0, 2.28, 0), 0.25, 14, 10, 1.0)
+    add_box(obj, (0, 1.78, 0), (0.86, 0.18, 0.30), 1.0)        # 肩
+    add_box(obj, (0.46, 1.45, 0.08), (0.13, 0.72, 0.13), 1.0)  # 右臂
+    add_box(obj, (-0.46, 1.55, 0.08), (0.13, 0.90, 0.13), 1.0) # 左臂
+    add_box(obj, (-0.58, 1.35, 0.10), (0.05, 2.30, 0.05), 1.0) # 手杖
+    obj.write("statue", "青铜像 h2.5")
 
 
 def main():
@@ -560,6 +714,13 @@ def main():
     sack()
     bush()
     low_wall()
+    fence()
+    statue()
+    city_wall()
+    city_gate()
+    rock()
+    cart()
+    haystack()
     print("output:", OUT_DIR)
 
 

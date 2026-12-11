@@ -1,0 +1,286 @@
+#include "LayerArena.h"
+
+#include <glm/gtc/matrix_transform.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <random>
+#include <string>
+
+namespace {
+	constexpr float k_GroundY    = -2.0f;
+	constexpr int   k_GridCols   = 115;    // 115 x 116 = 13,340 格
+	constexpr int   k_GridRows   = 116;
+	constexpr float k_GridStep   = 3.9f;   // 一格 3.9m
+	constexpr int   k_GroundCols = k_GridCols + 4;   // 两侧各留 2 格边
+	constexpr int   k_GroundRows = k_GridRows + 4;
+	constexpr float k_GroundHalfX = k_GroundCols * k_GridStep * 0.5f;
+	constexpr float k_GroundHalfZ = k_GroundRows * k_GridStep * 0.5f;
+	constexpr int   k_CheckerSquares = 8;  // Checkerboard.png 每边 8 格
+
+	// 与水平面约 40 度。
+	const glm::vec3 k_LightDirection = glm::normalize(glm::vec3(0.7f, -0.722f, -0.5f));
+
+	const glm::vec4 k_WhitePiece = { 0.95f, 0.95f, 0.93f, 1.0f };
+	const glm::vec4 k_BlackPiece = { 0.05f, 0.05f, 0.07f, 1.0f };
+}
+
+LayerArena::LayerArena()
+	: Layer("arenaLayer"),
+	  m_CameraController(1600.0f / 900.0f)
+{
+	const std::string shaderDir = "Fish/src/Platform/Vulkan/shaders/";
+	m_LitShader = Fish::Renderer::CreateShader("Lit", shaderDir + "lit.spv");
+
+	{
+		Fish::Ref<Fish::Texture2D> white =
+			Fish::Renderer::CreateTexture2D("Playground/assets/textures/White.png");
+		m_White.albedoSlot  = white->GetBindlessIndex();
+		m_White.samplerSlot = white->GetSamplerIndex();
+		m_White.roughness   = 0.45f;
+		m_White.metallic    = 0.0f;
+		m_Textures.push_back(white);
+	}
+	{
+		Fish::Ref<Fish::Texture2D> checker = Fish::Renderer::CreateTexture2D(
+			"Playground/assets/textures/Checkerboard.png", true);
+		m_Checker.albedoSlot  = checker->GetBindlessIndex();
+		m_Checker.samplerSlot = checker->GetSamplerIndex();
+		m_Checker.roughness   = 0.75f;
+		m_Checker.metallic    = 0.0f;
+		m_Textures.push_back(checker);
+	}
+
+	BuildArena();
+
+	m_CameraController.SetPose({ 40.0f, 26.0f, 44.0f }, 0.0f, -28.0f);
+	m_MainCameraId = Fish::Renderer::AddCamera(m_CameraController.GetCamera());
+	Fish::Renderer::SetPassCamera(Fish::RenderPass::Main, m_MainCameraId);
+	Fish::Renderer::SetLight({ .direction = k_LightDirection });
+	Fish::Renderer::SetShadowSplits({ 0.1f, 16.0f, 48.0f, 220.0f });
+}
+
+Fish::MeshId LayerArena::LoadMesh(const char* dir, const char* name)
+{
+	const std::string path =
+		"Playground/assets/models/" + std::string(dir) + "/" + std::string(name) + ".obj";
+	Fish::SceneInstance scene = Fish::ImportScene(path, m_LitShader);
+	if (scene.instances.empty()) {
+		FS_CORE_ERROR("LayerArena: 网格导入为空:{}", path);
+		return Fish::k_InvalidMeshId;
+	}
+	return scene.instances.front().meshId;
+}
+
+Fish::MeshId LayerArena::LoadSimpleMesh(const char* name)
+{
+	const std::string path = "Playground/assets/models/" + std::string(name) + ".obj";
+	Fish::SceneInstance scene = Fish::ImportScene(path, m_LitShader);
+	if (scene.instances.empty())
+		return Fish::k_InvalidMeshId;
+	return scene.instances.front().meshId;
+}
+
+glm::mat4 LayerArena::Place(const glm::vec3& position, float yawDegrees, float scale) const
+{
+	return glm::translate(glm::mat4(1.0f), position)
+		* glm::rotate(glm::mat4(1.0f), glm::radians(yawDegrees), glm::vec3(0.0f, 1.0f, 0.0f))
+		* glm::scale(glm::mat4(1.0f), glm::vec3(scale));
+}
+
+void LayerArena::Add(Fish::MeshId mesh, const glm::mat4& transform,
+	const Material& material, const glm::vec4& color, bool castsShadow)
+{
+	if (mesh == Fish::k_InvalidMeshId)
+		return;
+
+	m_Instances.push_back(Fish::Instance{
+		.meshId      = mesh,
+		.transform   = transform,
+		.color       = color,
+		.textureSlot = material.albedoSlot,
+		.samplerSlot = material.samplerSlot,
+		.normalmap_slot       = material.normalSlot,
+		.normalmapSamplerSlot = material.normalSamplerSlot,
+		.roughness   = material.roughness,
+		.metallic    = material.metallic,
+		.castsShadow = castsShadow,
+		.shader      = m_LitShader });
+}
+
+void LayerArena::BuildArena()
+{
+	const Fish::MeshId cube = LoadSimpleMesh("cube");
+
+	// 50 个棋子 mesh。每个实例按局部 AABB 最长边归一到 2.0 - 2.52m。
+	struct Entry
+	{
+		Fish::MeshId    mesh;
+		float           baseSize;
+	};
+	std::vector<Entry> chess;
+	chess.reserve(50);
+
+	auto meshSize = [](Fish::MeshId mesh) {
+		glm::vec3 mn(0.0f), mx(0.0f);
+		if (!Fish::Renderer::GetMeshBounds(mesh, mn, mx))
+			return 1.0f;
+		const glm::vec3 e = mx - mn;
+		return std::max({ e.x, e.y, e.z });
+	};
+
+	for (int i = 0; i < 50; ++i) {
+		char name[32];
+		std::snprintf(name, sizeof(name), "chess_%02d", i);
+		const Fish::MeshId mesh = LoadMesh("chess", name);
+		if (mesh != Fish::k_InvalidMeshId)
+			chess.push_back({ mesh, meshSize(mesh) });
+	}
+
+	// 地面:一格棋盘格 = 一个实例格。棋盘贴图每边 8 格。
+	const float uMax = static_cast<float>(k_GroundCols) / k_CheckerSquares;
+	const float vMax = static_cast<float>(k_GroundRows) / k_CheckerSquares;
+	const Fish::MeshVertex groundVertices[4] = {
+		{ { -0.5f, -0.5f, 0.0f }, {   0.0f,   0.0f }, { 0.0f, 0.0f, 1.0f } },
+		{ {  0.5f, -0.5f, 0.0f }, {   uMax,   0.0f }, { 0.0f, 0.0f, 1.0f } },
+		{ {  0.5f,  0.5f, 0.0f }, {   uMax,   vMax }, { 0.0f, 0.0f, 1.0f } },
+		{ { -0.5f,  0.5f, 0.0f }, {   0.0f,   vMax }, { 0.0f, 0.0f, 1.0f } },
+	};
+	const uint32_t groundIndices[6] = { 0, 1, 2, 2, 3, 0 };
+	m_Ground = Fish::Renderer::CreateMesh(groundVertices, 4, groundIndices, 6);
+	Add(m_Ground,
+		glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, k_GroundY, 0.0f))
+		* glm::rotate(glm::mat4(1.0f), glm::radians(-90.0f), glm::vec3(1.0f, 0.0f, 0.0f))
+		* glm::scale(glm::mat4(1.0f), glm::vec3(2.0f * k_GroundHalfX, 2.0f * k_GroundHalfZ, 1.0f)),
+		m_Checker, glm::vec4(1.0f), false);
+
+	// 内墙:原来 12.6m,现在加倍到 25.2m。外墙同步加倍。
+	constexpr float k_InteriorHeight = 25.2f;
+	constexpr float k_PerimeterHeight = 50.4f;
+
+	// 地面边缘围墙:内墙的 2 倍 = 50.4m。
+	const float py = k_GroundY + k_PerimeterHeight * 0.5f;
+	Add(cube, glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, py, -k_GroundHalfZ))
+		* glm::scale(glm::mat4(1.0f), glm::vec3(2.0f * k_GroundHalfX, k_PerimeterHeight, 2.0f)),
+		m_White, glm::vec4(1.0f));
+	Add(cube, glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, py, k_GroundHalfZ))
+		* glm::scale(glm::mat4(1.0f), glm::vec3(2.0f * k_GroundHalfX, k_PerimeterHeight, 2.0f)),
+		m_White, glm::vec4(1.0f));
+	Add(cube, glm::translate(glm::mat4(1.0f), glm::vec3(-k_GroundHalfX, py, 0.0f))
+		* glm::scale(glm::mat4(1.0f), glm::vec3(2.0f, k_PerimeterHeight, 2.0f * k_GroundHalfZ)),
+		m_White, glm::vec4(1.0f));
+	Add(cube, glm::translate(glm::mat4(1.0f), glm::vec3(k_GroundHalfX, py, 0.0f))
+		* glm::scale(glm::mat4(1.0f), glm::vec3(2.0f, k_PerimeterHeight, 2.0f * k_GroundHalfZ)),
+		m_White, glm::vec4(1.0f));
+
+	if (chess.empty())
+		return;
+
+	std::mt19937 rng(20261211u);
+	std::uniform_real_distribution<float> unit(0.0f, 1.0f);
+	const float halfCols = 0.5f * static_cast<float>(k_GridCols);
+	const float halfRows = 0.5f * static_cast<float>(k_GridRows);
+
+	// 墙占满整个棋盘格(厚度 = k_GridStep),落在格子上。
+	const float wallCenterY = k_GroundY + k_InteriorHeight * 0.5f;
+	std::vector<uint8_t> wallCells(static_cast<size_t>(k_GridCols) * k_GridRows, 0);
+	size_t wallCellCount = 0;
+
+	auto markWallCells = [&](int cx0, int cz0, int cx1, int cz1) {
+		for (int cz = cz0; cz <= cz1; ++cz) {
+			for (int cx = cx0; cx <= cx1; ++cx) {
+				if (cx < 0 || cx >= k_GridCols || cz < 0 || cz >= k_GridRows)
+					continue;
+				const size_t idx = static_cast<size_t>(cz) * k_GridCols + cx;
+				if (!wallCells[idx]) {
+					wallCells[idx] = 1;
+					++wallCellCount;
+				}
+			}
+		}
+	};
+
+	// extend: 0 不延伸, 1 -x, 2 +x, 3 -z, 4 +z(接到外墙)。
+	auto addWall = [&](int cx0, int cz0, int cx1, int cz1, int extend) {
+		markWallCells(std::min(cx0, cx1), std::min(cz0, cz1),
+			std::max(cx0, cx1), std::max(cz0, cz1));
+		const bool vertical = (cx0 == cx1);
+		float xMin = (static_cast<float>(std::min(cx0, cx1)) - halfCols) * k_GridStep;
+		float xMax = (static_cast<float>(std::max(cx0, cx1) + 1) - halfCols) * k_GridStep;
+		float zMin = (static_cast<float>(std::min(cz0, cz1)) - halfRows) * k_GridStep;
+		float zMax = (static_cast<float>(std::max(cz0, cz1) + 1) - halfRows) * k_GridStep;
+		if (extend == 1) xMin = -k_GroundHalfX;
+		if (extend == 2) xMax = k_GroundHalfX;
+		if (extend == 3) zMin = -k_GroundHalfZ;
+		if (extend == 4) zMax = k_GroundHalfZ;
+		Add(cube, glm::translate(glm::mat4(1.0f),
+			glm::vec3(0.5f * (xMin + xMax), wallCenterY, 0.5f * (zMin + zMax)))
+			* glm::scale(glm::mat4(1.0f),
+				glm::vec3(vertical ? k_GridStep : (xMax - xMin),
+					k_InteriorHeight,
+					vertical ? (zMax - zMin) : k_GridStep)),
+			m_White, glm::vec4(1.0f));
+	};
+
+	// 中央 2x2 房间:4 面外墙 + 十字隔墙 = 6 面;围成 4 个封闭区域。
+	addWall(37, 38, 37, 78, 0);
+	addWall(77, 38, 77, 78, 0);
+	addWall(37, 38, 77, 38, 0);
+	addWall(37, 78, 77, 78, 0);
+	addWall(57, 38, 57, 78, 0);
+	addWall(37, 58, 77, 58, 0);
+
+	// 3 条从外墙伸进来的隔断,互不相连,不形成新的封闭区域。
+	addWall(19, 0, 19, 30, 3);    // 北
+	addWall(96, 80, 96, 115, 4);  // 南
+	addWall(0, 58, 25, 58, 1);    // 西
+
+	if (chess.empty())
+		return;
+
+	struct Cell { float x, z; };
+	std::vector<Cell> cells;
+	cells.reserve(static_cast<size_t>(k_GridCols * k_GridRows) - wallCellCount);
+	for (int iz = 0; iz < k_GridRows; ++iz) {
+		for (int ix = 0; ix < k_GridCols; ++ix) {
+			if (wallCells[static_cast<size_t>(iz) * k_GridCols + ix])
+				continue;
+			cells.push_back({
+				(static_cast<float>(ix) + 0.5f - halfCols) * k_GridStep,
+				(static_cast<float>(iz) + 0.5f - halfRows) * k_GridStep });
+		}
+	}
+	std::shuffle(cells.begin(), cells.end(), rng);
+
+	const size_t occupied = std::min<size_t>(10000, cells.size());
+	for (size_t i = 0; i < occupied; ++i) {
+		const Cell& cell = cells[i];
+		const float yaw = unit(rng) * 360.0f;
+		const Entry& entry = chess[static_cast<size_t>(rng()) % chess.size()];
+		const float targetMax = 2.0f + 0.52f * unit(rng);
+		const float s = targetMax / std::max(entry.baseSize, 1e-3f);
+		const glm::vec4 color = (unit(rng) < 0.5f) ? k_WhitePiece : k_BlackPiece;
+		Add(entry.mesh, Place({ cell.x, k_GroundY, cell.z }, yaw, s), m_White, color);
+	}
+
+	const size_t totalCells = static_cast<size_t>(k_GridCols) * k_GridRows;
+	FS_CORE_INFO("LayerArena: {} instances, {} chess types, {} occupied / {} empty, "
+		"9 walls, {} wall cells, 4 closed rooms",
+		m_Instances.size(), chess.size(), occupied, totalCells - occupied, wallCellCount);
+}
+
+void LayerArena::OnUpdate(Fish::Timestep ts)
+{
+	m_CameraController.OnUpdate(ts);
+
+	Fish::Renderer::SetClearColor({ 0.10f, 0.11f, 0.14f, 1.0f });
+	for (const Fish::Instance& instance : m_Instances)
+		Fish::Renderer::Submit(instance);
+}
+
+void LayerArena::OnEvent(Fish::Event& e)
+{
+	m_CameraController.OnEvent(e);
+}

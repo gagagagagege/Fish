@@ -171,6 +171,12 @@ namespace Fish {
 		return vulkan->CreateMesh(vertices, vertexCount, indices, indexCount);
 	}
 
+	bool Renderer::GetMeshBounds(MeshId id, glm::vec3& outMin, glm::vec3& outMax)
+	{
+		return s_RendererAPI != nullptr
+			&& s_RendererAPI->GetMeshBounds(id, outMin, outMax);
+	}
+
 	Ref<VertexBuffer> Renderer::CreateVertexBuffer(const void* data, size_t size, uint32_t stride)
 	{
 		auto* vulkan = dynamic_cast<VulkanRendererAPI*>(s_RendererAPI);
