@@ -1,14 +1,16 @@
 # 点光源 + cube 阴影 —— 交接
 
-> 2026-12-11 建立。基于分支 `stage4-mesh-import`,commit `2c223b8`(GGX、法线贴图、10k 实例)。
+> 2026-12-11 建立,同日场景收敛后更新。基于分支 `stage4-mesh-import`,
+> 当前 `c2c2026`(场景收敛为 1 万棋子的 `LayerArena`)。
 > 这份文档记:已确认的决定、代码现状坐标、实现顺序、会撞的坑、验证要求、还没定的事。
-> 协作规则以 `CLAUDE.md` 为准。**上一轮会话没有改任何代码**,下面全是分析和坐标。
+> 协作规则以 `CLAUDE.md` 为准。**建立时没有改任何代码**,下面全是分析和坐标。
 
 ---
 
 ## 一、目标
 
-把 N 盏点光接进 `LayerField` 场景:按 `1/d²` 衰减、参与 GGX、**带 cube 阴影**。
+把 N 盏点光接进 `LayerArena` 场景:按 `1/d²` 衰减、参与 GGX、**带 cube 阴影**。
+`LayerField` 已随场景收敛删除;摆灯的位置改到 `LayerArena.cpp` 的构造里。
 
 用户 2026-12-11 明确确认:**这一轮包含 cube 阴影**,不是只做「灯能亮、穿墙」的第一版。
 
@@ -43,15 +45,15 @@
 | 环节 | 位置 | 现状 |
 |---|---|---|
 | 光源结构 | `Fish/src/Renderer/Light.h:8-13` | `direction` / `color`(强度已乘进)/ `ambient` |
-| CPU 存放 | `Fish/src/Renderer/Renderer.h:77` | `SceneData::CurrentLight`,跨帧保留 |
+| CPU 存放 | `Fish/src/Renderer/Renderer.h:80` | `SceneData::CurrentLight`,跨帧保留 |
 | 设置 | `Renderer.cpp:69-72` | `SetLight(const Light&)`,整份替换 |
 | 级联拟合用方向 | `Renderer.cpp:118-120` | `CurrentLight.direction` |
 | 传后端 | `Renderer.cpp:123-124` | `RendererAPI::DrawFrame(..., const Light& light, ...)` |
 | 参数声明 | `RendererAPI.h:96-110`、`VulkanRendererAPI.h:39-44` | 基类有空实现 |
-| 每帧填 UBO | `VulkanRendererAPI.cpp:1057-1070` | 写 `lightDirection`(w=0)、`lightColor`(w=1)、`ambientColor`(w=1) |
+| 每帧填 UBO | `VulkanRendererAPI.cpp:1061-1074` | 写 `lightDirection`(w=0)、`lightColor`(w=1)、`ambientColor`(w=1) |
 | UBO 定义 | `VulkanFrameData.h:57-67` | `LightCascadeUbo`,288 B |
 | 每帧 memcpy | `VulkanFrameData.cpp:116-119` | host-visible + coherent(`:37-40`) |
-| 着色 | `lit.slang:25-34` 声明,`:174` 取 L,`:236` radiance,`:238` ambient | 单方向光 |
+| 着色 | `lit.slang:25-34` 声明,`:173` 取 L,`:235` radiance,`:237` ambient | 单方向光 |
 
 `LightCascadeUbo` 偏移表:0 `cascadeVP[3]`(192 B)、192 `splits`、208 `texelSizes`、224 `invResolutions`、240 `lightDirection`、256 `lightColor`、272 `ambientColor`,共 288 B。
 
@@ -60,59 +62,66 @@
 | 环节 | 位置 | 现状 |
 |---|---|---|
 | 资源 | `VulkanRendererAPI.cpp:258-303` | 三张 `Image`,D32_SFLOAT,2048²/2048²/1024²(`ShadowCascadeCamera.h:13`) |
-| 采样器 | `VulkanRendererAPI.cpp:262-303` | 两个比较采样器,`ClampToBorder` + 白色边界 + `LessOrEqual` |
+| 采样器 | `VulkanRendererAPI.cpp:270-302` | 两个比较采样器,`ClampToBorder` + 白色边界 + `LessOrEqual` |
 | 描述符 | `VulkanDescriptorAllocator.h:27-29` | set 1 binding 2 = `shadowMaps[3]`,3/4 = 两个比较采样器 |
-| CPU 剔除 | `RendererAPI.cpp:38-87` | 世界 AABB 对三档光锥,产出 3 个下标列表 |
-| 阴影 pass | `VulkanRendererAPI.cpp:1080-1190` | 三档各一次 `beginRendering`,逐实例 push UBO + `drawIndexed`,正面剔除(`:1103`) |
-| 采样 | `lit.slang:69-123` | 近档 nearest 5×5、中档 linear 3×3、远档 1 次 |
-| 阴影 shader | `shadow.slang` | 30 行,只读 `cascadeVP[pc.cascadeIndex]`,空片元 |
+| CPU 剔除 | `RendererAPI.cpp:39-87` | 世界 AABB 对三档光锥,产出 3 个下标列表 |
+| 阴影 pass | `VulkanRendererAPI.cpp:1087-1190` | 三档各一次 `beginRendering`,逐实例 push UBO + `drawIndexed`,正面剔除(`:1108`) |
+| 采样 | `lit.slang:70-121` | 近档 nearest 5×5、中档 linear 3×3、远档 1 次 |
+| 阴影 shader | `shadow.slang` | 34 行,只读 `cascadeVP[pc.cascadeIndex]`,空片元 |
 
 ### 3.3 描述符与对齐
 
-- layout 从 SPIR-V 反射生成:`VulkanDescriptorAllocator.cpp:23-92`。新加 binding 不用手写 layout。
-- `AsDynamic`(`VulkanDescriptorAllocator.cpp:14-16`)把**所有** `StorageBuffer` 改成 `eStorageBufferDynamic`。走 SSBO 的话,set 2 的绑定 offset 数组要从 2 个变 3 个(`VulkanRendererAPI.cpp:1074`),而且 `DescriptorAllocator` 现在没有写 SSBO 的接口(只有 `writeUniformBuffer` / `writeSampledImages` / `writeSamplers`,`VulkanDescriptorAllocator.h:70-75`)。
-- `AddShaderBindings` 只比 set/binding/type 和数组长度,**不比 block 大小**(`VulkanDescriptorAllocator.cpp:41-70`)。host 和 shader 结构体错开是查不出来的,靠 `VulkanFrameData.h:38-46` 的 `static_assert(offsetof...)`。
+- layout 从 SPIR-V 反射生成:`VulkanDescriptorAllocator.cpp:23-75`(收集 binding)+ `:77-127`(建 layout)。新加 binding 不用手写 layout。
+- `AsDynamic`(`VulkanDescriptorAllocator.cpp:12-18`)把**所有** `StorageBuffer` 改成 `eStorageBufferDynamic`。走 SSBO 的话,set 2 的绑定 offset 数组要从 2 个变 3 个(`VulkanRendererAPI.cpp:1081`),而且 `DescriptorAllocator` 现在没有写 SSBO 的接口(只有 `writeUniformBuffer` / `writeSampledImages` / `writeSamplers`,`VulkanDescriptorAllocator.h:70-75`)。
+- `AddShaderBindings` 只比 set/binding/type 和数组长度,**不比 block 大小**(`VulkanDescriptorAllocator.cpp:23-75`)。host 和 shader 结构体错开是查不出来的,靠 `VulkanFrameData.h:38-46` 的 `static_assert(offsetof...)`。
 - `LightCascadeUbo` 是 std140:C++ 侧 `glm::vec3` 12 B / 对齐 4,shader 侧 16 B / 对齐 16;数组元素步长要向上取整到 16 的倍数。点光用两个 `vec4`(32 B)最稳。
-- push constant range 只有 **12 B**(`VulkanRendererAPI.cpp:720-726`,按 `PostPushConstants` 登记)。每面一个 mat4(64 B)塞不下,要么扩 range,要么把面 VP 放进 UBO 用索引选。
+- push constant range 只有 **12 B**(`VulkanRendererAPI.cpp:718-727`,按 `PostPushConstants` 登记)。每面一个 mat4(64 B)塞不下,要么扩 range,要么把面 VP 放进 UBO 用索引选。
 - `compile.bat` **没有** `shadow.slang` 那一行。改 `shadow.slang` 要手动编 spv,或者先把这行补进 bat。
 
 ### 3.4 cube 相关缺口
 
 - `ShadowMapDesc` 已有 `layerCount`(`VulkanImageDesc.h:37-42`),但没有 cube 标志。
-- `Image::create`(`VulkanImage.cpp:92-105`)不设 `VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT`。
-- `Image::createView`(`VulkanImage.cpp:140-150`)固定 `e2D`,参数只有 `levelCount/layerCount`,**没有 `baseArrayLayer`**。`VulkanImage.h:30` 的 TODO 已经写了「按层指定 base/levelCount,等阴影 pass 接进来再做」。
+- `Image::create`(`VulkanImage.cpp:88-116`)不设 `VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT`。
+- `Image::createView`(`VulkanImage.cpp:140-151`)固定 `e2D`,参数只有 `levelCount/layerCount`,**没有 `baseArrayLayer`**。`VulkanImage.h:30` 的 TODO 已经写了「按层指定 base/levelCount,等阴影 pass 接进来再做」。
 - `Image` 只存一个 `m_view`。cube 需要「采样用的 cube view + 6 个渲染用的面 view」,要么在 `VulkanRendererAPI` 另存 6 个 view,要么扩展 `Image`。
 - `Image` 的移动构造是手写成员列表(`VulkanImage.h:58-80`),给 `Image` 加成员必须同步改这里。
 
-### 3.5 上一轮会话查过的数字
+### 3.5 场景数字与 baseline
 
-`baseline/BASELINE.md`(2026-12-09):
+原来的 baseline 是在 `LayerField`(9,900 实例)上量的,场景已删。`LayerArena` 的现状:
 
-| 指标 | 值 |
+| 项 | 值 |
 |---|---|
-| 提交实例 | 9,900 |
-| draw / 描述符绑定 | 17,092 / 17,096 |
-| CPU 录制 | 2.44 ms(瓶颈) |
-| GPU | 1.26 ms |
-| 帧时 | 2.99 ms / 334 FPS |
-| 阴影 draw | 7,192(三档合计) |
+| 提交实例 | 10,014(10,000 棋子 + 9 内墙 + 4 外墙 + 1 地面) |
+| mesh / 贴图 | 52 / 2 张(64² + 1×1) |
+| 棋子几何 | 平均 1,788 顶点 / 1,159 三角形 |
+| 主 pass 三角形 | 约 1,160 万/帧 |
+| 阴影分界 | 0.1 / 16 / 48 / 220 |
 
-cube 阴影的估算:
+**Arena 的 Release baseline 还没量。** 做点光之前先按现有 `baseline/BASELINE.md` 的格式量一份
+(draw、描述符绑定、CPU 录制、GPU、帧时、阴影 draw),否则第 4 步没有可比的起点。
+
+cube 阴影的估算(按 arena 的 3.9 m 格子重算):
 
 | 项 | 数字 |
 |---|---|
 | 1024² cube 深度纹素 | 629 万/盏(现有三档合计 944 万) |
 | 1024² cube 显存 | 25.2 MB/盏(32 位深度) |
 | 512² cube 显存 | 6.3 MB/盏 |
-| 15 m 半径内实例 | 约 177 个(2 m 网格) |
-| 每盏 draw | 约 177 × 6 ≈ 1,062 |
-| 6 盏额外 draw | 约 6,400(+37%),全部压在 CPU 录制上 |
+| 15 m 半径内实例 | 约 36 个(3.9 m 网格,非墙格占 76.9%) |
+| 每盏 draw | 约 36 × 6 ≈ 216 |
+| 6 盏额外 draw | 约 1,300;绝对量比 field 少,但每盏 6 次 pass 的 CPU 录制仍是主要代价 |
 
 ---
 
 ## 四、实现顺序
 
 每一步都能单独编译、单独验证。**接口签名等用户给**,下面只写要动的位置和验收标准。
+
+### 第 0 步:量 arena baseline
+
+- Release 构建;按 `baseline/BASELINE.md` 的格式记录 draw、描述符绑定、CPU 录制、GPU、帧时、阴影 draw。
+- 验收:有一组点光改动前可比的数字;没有数字就不做 A/B。
 
 ### 第 1 步:`PointLight` 类型 + 登记接口
 
@@ -137,7 +146,7 @@ cube 阴影的估算:
 ### 第 4 步:lit.slang 循环 + 场景放灯(无阴影版先通)
 
 - `lit.slang`:结构体尾部对齐;方向光之后加逐盏循环。衰减用 `(1 - (d²/r²)²)² / d²`,半径处平滑归零。
-- `Playground/src/LayerField.cpp`:构造里放灯。
+- `Playground/src/LayerArena.cpp`:构造里放灯。
 - 重编 `lit.spv`。
 - 验收:构建通过;灯在墙两面都亮、距离衰减正确;验证层 0;记录新的 `gpuTotal`,和 baseline 对比。
 
@@ -188,7 +197,7 @@ cube 阴影的估算:
 8. **`SV_Depth` 关 early-Z**:深度 pass 的填充率会涨,测的时候拿 shadow pass 的 GPU 时间和现有级联比。
 9. **FOV 90° 的面**:`glm::perspective(radians(90), 1, near, far)`。`GLM_FORCE_DEPTH_ZERO_TO_ONE` 已全局开着,和现有阴影相机一致。
 10. **`compile.bat` 没有 `shadow.slang`**:改了要手动编,或先补进去。
-11. **`FrameData::EnsureUboCapacity(items.size() * 2)`**(`VulkanRendererAPI.cpp:989-990`):点光 shadow pass 的逐实例数据也在同一个环形缓冲里。现在的乘数 2 是「主 pass + 级联」,加 cube 阴影后要变成 `1 + 3 + 6 × 投影灯数`,每个面都要给每盏灯范围内的实例各留一份 ObjectUbo(256 B/实例)。
+11. **`FrameData::EnsureUboCapacity(objectPushes)`**(`VulkanRendererAPI.cpp:991-994`):点光 shadow pass 的逐实例数据也在同一个环形缓冲里。现在的 `objectPushes` 是 `items.size() + 三档 shadowLists 之和`;加 cube 阴影后要把每盏投影灯、每个面剔除出的列表也加进去,每个实例一份 ObjectUbo(256 B 对齐)。按 10,014 个实例算,漏算一档就是 MB 级的环缓冲缺口。
 12. **验证层**:cube 图的 `layerCount`、view 的 `baseArrayLayer`、采样器 addressMode 都会报具体 VUID,第一次跑就开验证层。
 
 ---
@@ -200,7 +209,7 @@ cube 阴影的估算:
 1. 构建 0 错误 0 警告。
 2. Release 跑十几秒,验证层 0 输出。
 3. 证明在干活:8 秒墙钟烧的 CPU 时间 > 墙钟(不是卡在 fence)。
-4. 边界事件单独跑:resize、最小化/还原、**`WM_CLOSE` 正常退出**(禁止 `taskkill /F`)。用 `baseline/close_window.ps1`。
+4. 边界事件单独跑:resize、最小化/还原、**`WM_CLOSE` 正常退出**(禁止 `taskkill /F`)。用 `Tools/close_window.ps1`。
 5. 验证手段本身要断言:resize 后客户端尺寸确实变了;进程确实是被 `WM_CLOSE` 结束的。
 6. 画面不能目视确认时,明确列出哪条路径没看:点光直接光、cube 阴影、接缝、acne 分开列。
 7. Debug 构建的数字不能做 A/B(录制约慢 24 倍)。
