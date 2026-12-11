@@ -986,8 +986,12 @@ namespace Fish {
 			m_ScreenshotBufferSize = screenshotBytes;
 		}
 
-		// 阴影 pass 和主 pass 各推一遍逐物体数据,所以按两倍预留。
-		frame.EnsureUboCapacity(m_DescriptorAllocator, static_cast<uint32_t>(items.size() * 2));
+		// 阴影 pass 和主 pass 共用同一个逐物体 UBO 环。阴影列表按级联剔除,
+		// 同一实例可能同时落进多个级联,所以不能按 items.size() * 2 估。
+		uint32_t objectPushes = static_cast<uint32_t>(items.size());
+		for (const std::vector<uint32_t>& list : shadowLists)
+			objectPushes += static_cast<uint32_t>(list.size());
+		frame.EnsureUboCapacity(m_DescriptorAllocator, objectPushes);
 
 		vk::Result acquireResult = vk::Result::eSuccess;
 		uint32_t   imageIndex = 0;

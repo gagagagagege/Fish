@@ -1,4 +1,3 @@
-#include "D:/Fish/build/CMakeFiles/Fish.dir/Debug/cmake_pch.hxx"
 #include "OrthographicCameraController.h"
 
 #include"Core/Input.h"

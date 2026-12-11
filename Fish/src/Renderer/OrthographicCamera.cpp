@@ -1,4 +1,3 @@
-#include "D:/Fish/build/CMakeFiles/Fish.dir/Debug/cmake_pch.hxx"
 #include "OrthographicCamera.h"
 #include <glm/gtc/matrix_transform.hpp>
 

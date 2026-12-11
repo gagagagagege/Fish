@@ -1,20 +1,23 @@
 #include "Layer3D.h"
 #include "LayerField.h"
+#include "LayerTown.h"
 #include "Core/EntryPoint.h"
 
-// 编译期场景选择:false = 3 个 cube 的 demo,true = 10k 实例的测试场。
-// 测试场只用来测数字,画面不追求好看。
-constexpr bool k_UseFieldScene = true;
+// 编译期场景选择:Demo3D = 3 个 cube,Field = 10k 实例的 baseline,
+// Town = 多网格多贴图的街区。
+enum class Scene { Demo3D, Field, Town };
+constexpr Scene k_Scene = Scene::Town;
 
 class Playground : public Fish::Application
 {
 public:
 	Playground()
 	{
-		if constexpr (k_UseFieldScene)
-			PushLayer(new LayerField());
-		else
-			PushLayer(new Layer3D());
+		switch (k_Scene) {
+		case Scene::Demo3D: PushLayer(new Layer3D());  break;
+		case Scene::Field:  PushLayer(new LayerField()); break;
+		case Scene::Town:   PushLayer(new LayerTown());  break;
+		}
 	}
 	~Playground() = default;
 };
