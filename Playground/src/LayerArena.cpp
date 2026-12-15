@@ -58,8 +58,17 @@ LayerArena::LayerArena()
 	m_CameraController.SetPose({ 40.0f, 26.0f, 44.0f }, 0.0f, -28.0f);
 	m_MainCameraId = Fish::Renderer::AddCamera(m_CameraController.GetCamera());
 	Fish::Renderer::SetPassCamera(Fish::RenderPass::Main, m_MainCameraId);
-	Fish::Renderer::SetLight({ .direction = k_LightDirection });
-	Fish::Renderer::SetShadowSplits({ 0.1f, 16.0f, 48.0f, 220.0f });
+	Fish::Renderer::SetLight({ .direction = k_LightDirection, .color = glm::vec3(0.35f) });
+	Fish::Renderer::SetShadowSplits({ 0.1f, 30.0f, 110.0f, 320.0f });
+	// 四盏淡黄色点光,放在北隔断/西隔断与外围墙、屋顶相交的四个角内侧。
+	// 球半径 0.8 m,圆心从三个相交面各退 0.8 m,让球体贴着墙角和顶底。
+	const glm::vec3 paleYellow(900.0f, 840.0f, 675.0f);
+	Fish::Renderer::SetPointLights({
+		{ .position = { -230.25f, 22.4f,  -0.80f }, .color = paleYellow, .radius = 70.0f },
+		{ .position = { -230.25f, 22.4f,   4.70f }, .color = paleYellow, .radius = 70.0f },
+		{ .position = { -150.95f, 22.4f, -232.20f }, .color = paleYellow, .radius = 70.0f },
+		{ .position = { -145.45f, 22.4f, -232.20f }, .color = paleYellow, .radius = 70.0f }
+	});
 }
 
 Fish::MeshId LayerArena::LoadMesh(const char* dir, const char* name)
@@ -91,7 +100,8 @@ glm::mat4 LayerArena::Place(const glm::vec3& position, float yawDegrees, float s
 }
 
 void LayerArena::Add(Fish::MeshId mesh, const glm::mat4& transform,
-	const Material& material, const glm::vec4& color, bool castsShadow)
+	const Material& material, const glm::vec4& color, bool castsShadow,
+	const glm::vec3& emissive)
 {
 	if (mesh == Fish::k_InvalidMeshId)
 		return;
@@ -106,6 +116,7 @@ void LayerArena::Add(Fish::MeshId mesh, const glm::mat4& transform,
 		.normalmapSamplerSlot = material.normalSamplerSlot,
 		.roughness   = material.roughness,
 		.metallic    = material.metallic,
+		.emissive    = emissive,
 		.castsShadow = castsShadow,
 		.shader      = m_LitShader });
 }
@@ -113,6 +124,7 @@ void LayerArena::Add(Fish::MeshId mesh, const glm::mat4& transform,
 void LayerArena::BuildArena()
 {
 	const Fish::MeshId cube = LoadSimpleMesh("cube");
+	const Fish::MeshId sphere = LoadSimpleMesh("sphere");
 
 	// 50 个棋子 mesh。每个实例按局部 AABB 最长边归一到 2.0 - 2.52m。
 	struct Entry
@@ -224,11 +236,7 @@ void LayerArena::BuildArena()
 			m_White, glm::vec4(1.0f));
 	};
 
-	// 中央 2x2 房间:4 面外墙 + 十字隔墙 = 6 面;围成 4 个封闭区域。
-	addWall(37, 38, 37, 78, 0);
-	addWall(77, 38, 77, 78, 0);
-	addWall(37, 38, 77, 38, 0);
-	addWall(37, 78, 77, 78, 0);
+	// 中央只剩十字隔墙,原来的四面封闭外围墙已去掉。
 	addWall(57, 38, 57, 78, 0);
 	addWall(37, 58, 77, 58, 0);
 
@@ -236,6 +244,48 @@ void LayerArena::BuildArena()
 	addWall(19, 0, 19, 30, 3);    // 北
 	addWall(96, 80, 96, 115, 4);  // 南
 	addWall(0, 58, 25, 58, 1);    // 西
+
+	// 北隔断和西隔断上的顶:宽 70m(沿墙法线方向居中),长度和墙同长,底面贴墙顶 y=23.2。
+	constexpr float k_RoofWidth     = 175.0f;
+	constexpr float k_RoofThickness = 1.0f;
+	const float roofCenterY = k_GroundY + k_InteriorHeight + k_RoofThickness * 0.5f;
+
+	// 北隔断: x 中心在格子 19,长度从北外围墙(z=-GroundHalfZ)到行 30 的南端。
+	const float northWallX    = (19.0f + 0.5f - halfCols) * k_GridStep;
+	const float northWallZMin = -k_GroundHalfZ;
+	const float northWallZMax = (30.0f + 1.0f - halfRows) * k_GridStep;
+	const float northWallLen  = northWallZMax - northWallZMin;
+	Add(cube,
+		glm::translate(glm::mat4(1.0f), glm::vec3(northWallX, roofCenterY,
+			0.5f * (northWallZMin + northWallZMax)))
+		* glm::scale(glm::mat4(1.0f), glm::vec3(k_RoofWidth, k_RoofThickness, northWallLen)),
+		m_White, glm::vec4(1.0f));
+
+	// 西隔断: z 中心在格子 58,长度从西外围墙(x=-GroundHalfX)到列 25 的东端。
+	const float westWallZ    = (58.0f + 0.5f - halfRows) * k_GridStep;
+	const float westWallXMin = -k_GroundHalfX;
+	const float westWallXMax = (25.0f + 1.0f - halfCols) * k_GridStep;
+	const float westWallLen  = westWallXMax - westWallXMin;
+	Add(cube,
+		glm::translate(glm::mat4(1.0f), glm::vec3(
+			0.5f * (westWallXMin + westWallXMax), roofCenterY, westWallZ))
+		* glm::scale(glm::mat4(1.0f), glm::vec3(westWallLen, k_RoofThickness, k_RoofWidth)),
+		m_White, glm::vec4(1.0f));
+
+	// 四盏点光的发光球体:半径 0.8m(sphere.obj 半径 0.5,scale 1.6)。
+	if (sphere != Fish::k_InvalidMeshId) {
+		constexpr float k_BulbRadius = 0.8f;
+		const glm::vec3 bulbEmissive(6.0f, 5.0f, 2.8f);
+		const std::array<glm::vec3, 4> bulbPositions = {
+			glm::vec3{ -230.25f, 22.4f,  -0.80f },
+			glm::vec3{ -230.25f, 22.4f,   4.70f },
+			glm::vec3{ -150.95f, 22.4f, -232.20f },
+			glm::vec3{ -145.45f, 22.4f, -232.20f }
+		};
+		for (const glm::vec3& pos : bulbPositions)
+			Add(sphere, Place(pos, 0.0f, 2.0f * k_BulbRadius), m_White,
+				glm::vec4(1.0f), false, bulbEmissive);
+	}
 
 	if (chess.empty())
 		return;
@@ -267,7 +317,7 @@ void LayerArena::BuildArena()
 
 	const size_t totalCells = static_cast<size_t>(k_GridCols) * k_GridRows;
 	FS_CORE_INFO("LayerArena: {} instances, {} chess types, {} occupied / {} empty, "
-		"9 walls, {} wall cells, 4 closed rooms",
+		"5 walls, {} wall cells",
 		m_Instances.size(), chess.size(), occupied, totalCells - occupied, wallCellCount);
 }
 
@@ -275,7 +325,7 @@ void LayerArena::OnUpdate(Fish::Timestep ts)
 {
 	m_CameraController.OnUpdate(ts);
 
-	Fish::Renderer::SetClearColor({ 0.10f, 0.11f, 0.14f, 1.0f });
+	Fish::Renderer::SetClearColor({ 0.16f, 0.16f, 0.17f, 1.0f });
 	for (const Fish::Instance& instance : m_Instances)
 		Fish::Renderer::Submit(instance);
 }

@@ -30,6 +30,7 @@ namespace Fish {
 			VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME
 		};
 		constexpr uint32_t k_MaxFramesInFlight = 2;
+		constexpr uint32_t k_PointShadowResolution = 512;
 
 		const float k_UnitQuad[4][2]     = { {-0.5f,-0.5f}, {0.5f,-0.5f}, {0.5f,0.5f}, {-0.5f,0.5f} };
 		const float k_UnitQuadUv[4][2]   = { {0.0f,0.0f}, {1.0f,0.0f}, {1.0f,1.0f}, {0.0f,1.0f} };
@@ -98,7 +99,7 @@ namespace Fish {
 			vk::ImageLayout oldLayout, vk::ImageLayout newLayout,
 			vk::AccessFlags srcAccess, vk::AccessFlags dstAccess,
 			vk::PipelineStageFlags srcStage, vk::PipelineStageFlags dstStage,
-			vk::ImageAspectFlags aspect)
+			vk::ImageAspectFlags aspect, uint32_t layerCount = 1)
 		{
 			vk::ImageMemoryBarrier barrier{};
 			barrier.oldLayout = oldLayout;
@@ -110,7 +111,7 @@ namespace Fish {
 			barrier.subresourceRange.baseMipLevel = 0;
 			barrier.subresourceRange.levelCount = 1;
 			barrier.subresourceRange.baseArrayLayer = 0;
-			barrier.subresourceRange.layerCount = 1;
+			barrier.subresourceRange.layerCount = layerCount;
 			barrier.srcAccessMask = srcAccess;
 			barrier.dstAccessMask = dstAccess;
 
@@ -163,11 +164,15 @@ namespace Fish {
 		m_ShadowShader = std::make_shared<VulkanShader>(m_DeviceContext.get(),
 			m_DescriptorAllocator, "Shadow", "Fish/src/Platform/Vulkan/shaders/shadow.spv");
 
-		// 两个 post pass 各一个 shader,片元入口都叫 fragMain。
+		// 四个 post pass 各一个 shader,片元入口都叫 fragMain。
 		m_PostTonemapShader = std::make_shared<VulkanShader>(m_DeviceContext.get(),
 			m_DescriptorAllocator, "PostTonemap", "Fish/src/Platform/Vulkan/shaders/post_tonemap.spv");
 		m_PostFxaaShader = std::make_shared<VulkanShader>(m_DeviceContext.get(),
 			m_DescriptorAllocator, "PostFxaa", "Fish/src/Platform/Vulkan/shaders/post_fxaa.spv");
+		m_PostBloomBrightShader = std::make_shared<VulkanShader>(m_DeviceContext.get(),
+			m_DescriptorAllocator, "PostBloomBright", "Fish/src/Platform/Vulkan/shaders/post_bloom_bright.spv");
+		m_PostBloomDownShader = std::make_shared<VulkanShader>(m_DeviceContext.get(),
+			m_DescriptorAllocator, "PostBloomDown", "Fish/src/Platform/Vulkan/shaders/post_bloom_down.spv");
 
 		// 批的顶点缓冲每帧槽一份,槽数跟着帧在飞数走。真正的 Buffer 推迟到
 		// 第一次画那个批时才建 —— 那时才知道要多大。
@@ -265,15 +270,16 @@ namespace Fish {
 				.layerCount = 1 }, m_DeviceContext.get());
 		}
 
-		// 比较采样器:硬件做 ref <= stored。nearest 给近档,linear 给中远档。
-		const auto createSampler = [&](vk::Filter filter) {
+		// 比较采样器:硬件做 ref <= stored。三档级联用 ClampToBorder,
+		// 点光 cube 用 ClampToEdge(Vulkan 不允许 cube 采样用 ClampToBorder)。
+		const auto createSampler = [&](vk::Filter filter, vk::SamplerAddressMode addressMode) {
 			const vk::SamplerCreateInfo samplerInfo{
 				.magFilter               = filter,
 				.minFilter               = filter,
 				.mipmapMode              = vk::SamplerMipmapMode::eNearest,
-				.addressModeU            = vk::SamplerAddressMode::eClampToBorder,
-				.addressModeV            = vk::SamplerAddressMode::eClampToBorder,
-				.addressModeW            = vk::SamplerAddressMode::eClampToBorder,
+				.addressModeU            = addressMode,
+				.addressModeV            = addressMode,
+				.addressModeW            = addressMode,
 				.mipLodBias              = 0.0f,
 				.anisotropyEnable        = vk::False,
 				.maxAnisotropy           = 1.0f,
@@ -288,8 +294,6 @@ namespace Fish {
 			return vk::raii::Sampler(m_DeviceContext->device, samplerInfo);
 		};
 
-		m_ShadowSamplerNearest = createSampler(vk::Filter::eNearest);
-
 		// D32 的线性过滤是可选特性。不支持时 linear 档退回 nearest,
 		// 中档的 4 次 tap 就变成 4 个最近邻采样,画面略硬但不会撞验证层。
 		const vk::FormatProperties formatProps =
@@ -299,7 +303,31 @@ namespace Fish {
 			vk::FormatFeatureFlags{};
 		if (!linearSupported)
 			FS_CORE_WARN("D32_SFLOAT 不支持线性过滤,PCF 的 linear 档退回 nearest");
-		m_ShadowSamplerLinear = createSampler(linearSupported ? vk::Filter::eLinear : vk::Filter::eNearest);
+		const vk::Filter shadowFilter = linearSupported ? vk::Filter::eLinear : vk::Filter::eNearest;
+		m_ShadowSamplerLinear =
+			createSampler(shadowFilter, vk::SamplerAddressMode::eClampToBorder);
+		m_PointShadowSampler =
+			createSampler(shadowFilter, vk::SamplerAddressMode::eClampToEdge);
+
+		// 4 盏点光各一张 512² × 6 层 D32 cube 图;Image 里的默认 view 是 eCube,
+		// 渲染用的 6 个面 view 单独建并存起来。
+		for (uint32_t i = 0; i < k_MaxPointLights; ++i) {
+			m_PointShadowImages[i] = Image(ShadowMapDesc{
+				.extent     = ImageExtent{ k_PointShadowResolution, k_PointShadowResolution },
+				.format     = ShadowFormat::D32_SFLOAT,
+				.layerCount = 6,
+				.cube       = true }, m_DeviceContext.get());
+
+			m_PointShadowFaceViews[i].clear();
+			m_PointShadowFaceViews[i].reserve(k_PointShadowFaceCount);
+			for (uint32_t face = 0; face < k_PointShadowFaceCount; ++face) {
+				m_PointShadowFaceViews[i].emplace_back(Image::createView(
+					*m_PointShadowImages[i].getHandle(),
+					m_PointShadowImages[i].getFormat(),
+					m_DeviceContext->device,
+					1, 1, vk::ImageViewType::e2D, face));
+			}
+		}
 	}
 
 	// 发号优先用回收回来的,没有才往上加。两个表各管各的。
@@ -360,6 +388,22 @@ namespace Fish {
 				.format = TextureFormat::RGBA8_UNORM }, m_DeviceContext.get());
 		}
 
+		// bloom 链:1/2 和 1/4 分辨率,都是 16F 线性 HDR。
+		const ImageExtent halfExtent{ std::max(1u, extent.width / 2),
+			std::max(1u, extent.height / 2) };
+		const ImageExtent quarterExtent{ std::max(1u, halfExtent.width / 2),
+			std::max(1u, halfExtent.height / 2) };
+		m_BloomHalfImages.resize(k_MaxFramesInFlight);
+		for (Image& image : m_BloomHalfImages) {
+			image = Image(PostMapDesc{ .extent = halfExtent,
+				.format = TextureFormat::RGBA16_SFLOAT }, m_DeviceContext.get());
+		}
+		m_BloomQuarterImages.resize(k_MaxFramesInFlight);
+		for (Image& image : m_BloomQuarterImages) {
+			image = Image(PostMapDesc{ .extent = quarterExtent,
+				.format = TextureFormat::RGBA16_SFLOAT }, m_DeviceContext.get());
+		}
+
 		// 两个 post pass 都采样整帧,只需要 clamp + linear,不涉及 mip。
 		if (m_PostSampler == nullptr) {
 			m_PostSampler = vk::raii::Sampler(m_DeviceContext->device, vk::SamplerCreateInfo{
@@ -386,8 +430,12 @@ namespace Fish {
 
 		std::vector<vk::DescriptorImageInfo> colorInfos;
 		std::vector<vk::DescriptorImageInfo> ldrInfos;
+		std::vector<vk::DescriptorImageInfo> bloomHalfInfos;
+		std::vector<vk::DescriptorImageInfo> bloomQuarterInfos;
 		colorInfos.reserve(m_PostImages.size());
 		ldrInfos.reserve(m_PostLdrImages.size());
+		bloomHalfInfos.reserve(m_BloomHalfImages.size());
+		bloomQuarterInfos.reserve(m_BloomQuarterImages.size());
 		for (Image& image : m_PostImages) {
 			colorInfos.push_back({ .imageView = *image.getView(),
 				.imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal });
@@ -396,14 +444,40 @@ namespace Fish {
 			ldrInfos.push_back({ .imageView = *image.getView(),
 				.imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal });
 		}
+		for (Image& image : m_BloomHalfImages) {
+			bloomHalfInfos.push_back({ .imageView = *image.getView(),
+				.imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal });
+		}
+		for (Image& image : m_BloomQuarterImages) {
+			bloomQuarterInfos.push_back({ .imageView = *image.getView(),
+				.imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal });
+		}
 
 		m_DescriptorAllocator.writeSampledImages(m_TextureTableSet,
 			k_PostColorImagesBinding, 0, colorInfos);
 		m_DescriptorAllocator.writeSampledImages(m_TextureTableSet,
 			k_PostLdrImagesBinding, 0, ldrInfos);
+		m_DescriptorAllocator.writeSampledImages(m_TextureTableSet,
+			k_BloomHalfImagesBinding, 0, bloomHalfInfos);
+		m_DescriptorAllocator.writeSampledImages(m_TextureTableSet,
+			k_BloomQuarterImagesBinding, 0, bloomQuarterInfos);
 		m_DescriptorAllocator.writeSamplers(m_TextureTableSet,
 			k_PostSamplerBinding, 0,
 			{ vk::DescriptorImageInfo{ .sampler = *m_PostSampler } });
+
+		// 点光 cube 阴影图 + 采样器。
+		FS_CORE_ASSERT(m_PointShadowSampler != nullptr, "点光阴影资源还没建");
+		std::vector<vk::DescriptorImageInfo> pointShadowInfos;
+		pointShadowInfos.reserve(m_PointShadowImages.size());
+		for (Image& image : m_PointShadowImages) {
+			pointShadowInfos.push_back({ .imageView = *image.getView(),
+				.imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal });
+		}
+		m_DescriptorAllocator.writeSampledImages(m_TextureTableSet,
+			k_PointShadowImagesBinding, 0, pointShadowInfos);
+		m_DescriptorAllocator.writeSamplers(m_TextureTableSet,
+			k_PointShadowSamplerBinding, 0,
+			{ vk::DescriptorImageInfo{ .sampler = *m_PointShadowSampler } });
 	}
 
 	VulkanRendererAPI::BindlessTextureIndices VulkanRendererAPI::RegisterTexture(texture& tex)
@@ -681,8 +755,7 @@ namespace Fish {
 			k_TextureSamplerBinding, 0, m_SamplerInfos);
 
 		// 三张级联图不走发号。主 pass 只在它们处于 ShaderReadOnly 时采样。
-		FS_CORE_ASSERT(m_ShadowSamplerNearest != nullptr && m_ShadowSamplerLinear != nullptr,
-			"阴影资源还没建");
+		FS_CORE_ASSERT(m_ShadowSamplerLinear != nullptr, "阴影资源还没建");
 		std::vector<vk::DescriptorImageInfo> shadowImageInfos;
 		shadowImageInfos.reserve(m_ShadowImages.size());
 		for (Image& image : m_ShadowImages) {
@@ -692,9 +765,6 @@ namespace Fish {
 		}
 		m_DescriptorAllocator.writeSampledImages(m_TextureTableSet,
 			k_ShadowImageBinding, 0, shadowImageInfos);
-		m_DescriptorAllocator.writeSamplers(m_TextureTableSet,
-			k_ShadowSamplerBinding, 0,
-			{ vk::DescriptorImageInfo{ .sampler = *m_ShadowSamplerNearest } });
 		m_DescriptorAllocator.writeSamplers(m_TextureTableSet,
 			k_ShadowSamplerLinearBinding, 0,
 			{ vk::DescriptorImageInfo{ .sampler = *m_ShadowSamplerLinear } });
@@ -885,7 +955,10 @@ namespace Fish {
 		const std::vector<glm::vec3>& cameraPositions,
 		const std::array<CameraId, k_RenderPassCount>& passCameras,
 		const std::array<ShadowCascadeCamera, 3>& shadowCascades,
-		const std::array<std::vector<uint32_t>, 3>& shadowLists)
+		const std::array<std::vector<uint32_t>, 3>& shadowLists,
+		float exposure,
+		const std::vector<PointLight>& pointLights,
+		const PointShadowFrameData& pointShadow)
 	{
 		FS_PROFILE_SCOPE("VulkanRendererAPI::DrawFrame");
 		using namespace Diagnostics;
@@ -902,6 +975,9 @@ namespace Fish {
 
 		m_LastInputItems  = items.size();
 		m_LastCameraCount = cameraVPs.size();
+
+		const uint32_t pointLightCount = static_cast<uint32_t>(
+			std::min(pointLights.size(), static_cast<size_t>(k_MaxPointLights)));
 
 		EnsureRenderState();
 
@@ -988,9 +1064,12 @@ namespace Fish {
 
 		// 阴影 pass 和主 pass 共用同一个逐物体 UBO 环。阴影列表按级联剔除,
 		// 同一实例可能同时落进多个级联,所以不能按 items.size() * 2 估。
+		// 点光 cube 每个面复用同一批 offset,所以每盏灯只按列表大小算一次。
 		uint32_t objectPushes = static_cast<uint32_t>(items.size());
 		for (const std::vector<uint32_t>& list : shadowLists)
 			objectPushes += static_cast<uint32_t>(list.size());
+		for (uint32_t i = 0; i < pointLightCount; ++i)
+			objectPushes += static_cast<uint32_t>(pointShadow.casterLists[i].size());
 		frame.EnsureUboCapacity(m_DescriptorAllocator, objectPushes);
 
 		vk::Result acquireResult = vk::Result::eSuccess;
@@ -1071,6 +1150,17 @@ namespace Fish {
 		lightCascadeUbo.lightDirection = glm::vec4(glm::normalize(light.direction), 0.0f);
 		lightCascadeUbo.lightColor     = glm::vec4(light.color, 1.0f);
 		lightCascadeUbo.ambientColor   = glm::vec4(light.ambient, 1.0f);
+
+		lightCascadeUbo.pointLightCount = pointLightCount;
+		for (uint32_t i = 0; i < pointLightCount; ++i) {
+			const PointLight& pointLight = pointLights[i];
+			lightCascadeUbo.pointLights[i].positionRadius =
+				glm::vec4(pointLight.position, pointLight.radius);
+			lightCascadeUbo.pointLights[i].color = glm::vec4(pointLight.color, 1.0f);
+			for (uint32_t face = 0; face < k_PointShadowFaceCount; ++face)
+				lightCascadeUbo.pointFaceVP[i * k_PointShadowFaceCount + face] =
+					pointShadow.faceVPs[i][face];
+		}
 		frame.UpdateShadowUbos(mainCameraUbo, lightCascadeUbo);
 
 		// set 2 两个 binding 都是 dynamic,按 binding 顺序给两个 offset。
@@ -1166,7 +1256,7 @@ namespace Fish {
 					const uint32_t dynamicOffset = frame.PushObjectUbo(instance.transform,
 						instance.color, instance.textureSlot, instance.samplerSlot,
 						instance.normalmap_slot, instance.normalmapSamplerSlot,
-						instance.roughness, instance.metallic);
+						instance.roughness, instance.metallic, instance.emissive);
 					commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
 						m_PipelineCache->layout(), k_ObjectUboSet, *frame.descriptorSet(), dynamicOffset);
 					counters.descriptorSetBinds++;
@@ -1203,6 +1293,116 @@ namespace Fish {
 					vk::PipelineStageFlagBits::eEarlyFragmentTests | vk::PipelineStageFlagBits::eLateFragmentTests,
 					vk::PipelineStageFlagBits::eFragmentShader,
 					vk::ImageAspectFlagBits::eDepth);
+			}
+
+			// ---- 点光 cube 阴影:每盏 6 个面 ----
+			for (uint32_t lightIndex = 0; lightIndex < pointLightCount; ++lightIndex) {
+				Image& cubeImage = m_PointShadowImages[lightIndex];
+
+				// 整张 cube 图一次转换 6 层。
+				transitionSwapImage(commandBuffer, *cubeImage.getHandle(),
+					vk::ImageLayout::eUndefined, vk::ImageLayout::eDepthAttachmentOptimal,
+					vk::AccessFlagBits::eNone, vk::AccessFlagBits::eDepthStencilAttachmentWrite,
+					vk::PipelineStageFlagBits::eTopOfPipe,
+					vk::PipelineStageFlagBits::eEarlyFragmentTests | vk::PipelineStageFlagBits::eLateFragmentTests,
+					vk::ImageAspectFlagBits::eDepth, k_PointShadowFaceCount);
+
+				// 同一实例的 ObjectUbo 6 个面共用一份,只推一次。
+				struct PushedCaster { uint32_t instanceIndex; uint32_t offset; };
+				std::vector<PushedCaster> casters;
+				casters.reserve(pointShadow.casterLists[lightIndex].size());
+				for (uint32_t instanceIndex : pointShadow.casterLists[lightIndex]) {
+					const Instance& instance = items[instanceIndex];
+					if (instance.meshId >= m_Meshes.size()) {
+						counters.skippedInvalidMesh++;
+						continue;
+					}
+					const uint32_t offset = frame.PushObjectUbo(instance.transform,
+						instance.color, instance.textureSlot, instance.samplerSlot,
+						instance.normalmap_slot, instance.normalmapSamplerSlot,
+						instance.roughness, instance.metallic, instance.emissive);
+					casters.push_back({ instanceIndex, offset });
+				}
+
+				for (uint32_t face = 0; face < k_PointShadowFaceCount; ++face) {
+					vk::RenderingAttachmentInfo pointDepth{};
+					pointDepth.imageView = *m_PointShadowFaceViews[lightIndex][face];
+					pointDepth.imageLayout = vk::ImageLayout::eDepthAttachmentOptimal;
+					pointDepth.loadOp = vk::AttachmentLoadOp::eClear;
+					pointDepth.storeOp = vk::AttachmentStoreOp::eStore;
+					pointDepth.clearValue = vk::ClearDepthStencilValue(1.0f, 0);
+
+					vk::RenderingInfo pointRendering{};
+					pointRendering.renderArea = vk::Rect2D{ vk::Offset2D{ 0, 0 },
+						vk::Extent2D{ k_PointShadowResolution, k_PointShadowResolution } };
+					pointRendering.layerCount = 1;
+					pointRendering.colorAttachmentCount = 0;
+					pointRendering.pColorAttachments = nullptr;
+					pointRendering.pDepthAttachment = &pointDepth;
+
+					commandBuffer.beginRendering(pointRendering);
+					BeginDebugLabel(commandBuffer, "PointShadow");
+
+					vk::Viewport pointViewport{ 0.0f, 0.0f,
+						static_cast<float>(k_PointShadowResolution),
+						static_cast<float>(k_PointShadowResolution), 0.0f, 1.0f };
+					commandBuffer.setViewport(0, pointViewport);
+					commandBuffer.setScissor(0, vk::Rect2D{ vk::Offset2D{ 0, 0 },
+						vk::Extent2D{ k_PointShadowResolution, k_PointShadowResolution } });
+					commandBuffer.setCullMode(vk::CullModeFlagBits::eBack);
+					commandBuffer.setFrontFace(vk::FrontFace::eClockwise);
+					commandBuffer.setPolygonModeEXT(vk::PolygonMode::eFill);
+					commandBuffer.setLineWidth(1.0f);
+					commandBuffer.setDepthTestEnable(vk::True);
+					commandBuffer.setDepthWriteEnable(vk::True);
+
+					const uint32_t matrixIndex =
+						3 + lightIndex * k_PointShadowFaceCount + face;
+					commandBuffer.pushConstants<uint32_t>(m_PipelineCache->layout(),
+						vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
+						0, matrixIndex);
+					counters.pushConstantCalls++;
+
+					for (const PushedCaster& caster : casters) {
+						const Instance& instance = items[caster.instanceIndex];
+						const Mesh& mesh = m_Meshes[instance.meshId];
+						commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
+							m_PipelineCache->layout(), k_ObjectUboSet, *frame.descriptorSet(),
+							caster.offset);
+						counters.descriptorSetBinds++;
+
+						if (!shadowBuffersBound) {
+							commandBuffer.bindVertexBuffers(0, *m_MeshVertexBuffer.getHandle(), { 0 });
+							commandBuffer.bindIndexBuffer(*m_MeshIndexBuffer.getHandle(), 0,
+								vk::IndexType::eUint32);
+							shadowBuffersBound = true;
+						}
+
+						CoveragePoints::RenderMeshPath.Hit();
+						if (mesh.indexCount > 0) {
+							commandBuffer.drawIndexed(mesh.indexCount, 1, mesh.firstIndex,
+								static_cast<int32_t>(mesh.firstVertex), 0);
+							counters.indexedDraws++;
+							CoveragePoints::RenderIndexed.Hit();
+						}
+						else {
+							commandBuffer.draw(mesh.vertexCount, 1, mesh.firstVertex, 0);
+							counters.nonIndexedDraws++;
+							CoveragePoints::RenderNonIndexed.Hit();
+						}
+						counters.drawnShadow++;
+					}
+
+					EndDebugLabel(commandBuffer);
+					commandBuffer.endRendering();
+				}
+
+				transitionSwapImage(commandBuffer, *cubeImage.getHandle(),
+					vk::ImageLayout::eDepthAttachmentOptimal, vk::ImageLayout::eShaderReadOnlyOptimal,
+					vk::AccessFlagBits::eDepthStencilAttachmentWrite, vk::AccessFlagBits::eShaderRead,
+					vk::PipelineStageFlagBits::eEarlyFragmentTests | vk::PipelineStageFlagBits::eLateFragmentTests,
+					vk::PipelineStageFlagBits::eFragmentShader,
+					vk::ImageAspectFlagBits::eDepth, k_PointShadowFaceCount);
 			}
 		}
 
@@ -1322,7 +1522,7 @@ namespace Fish {
 			const uint32_t dynamicOffset = frame.PushObjectUbo(instance.transform, instance.color,
 				instance.textureSlot, instance.samplerSlot,
 				instance.normalmap_slot, instance.normalmapSamplerSlot,
-				instance.roughness, instance.metallic);
+				instance.roughness, instance.metallic, instance.emissive);
 			commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
 				m_PipelineCache->layout(), k_ObjectUboSet, *frame.descriptorSet(), dynamicOffset);
 			counters.descriptorSetBinds++;
@@ -1356,13 +1556,168 @@ namespace Fish {
 		EndDebugLabel(commandBuffer);
 		commandBuffer.endRendering();
 
-		// ---- post pass 1:16F 线性 -> ACES -> 手动编码,写 UNORM ----
+		// ---- post pass 1:16F 线性 -> 阈值 + 降采样,写 bloomHalf ----
 		transitionSwapImage(commandBuffer, *postHdr.getHandle(),
 			vk::ImageLayout::eColorAttachmentOptimal, vk::ImageLayout::eShaderReadOnlyOptimal,
 			vk::AccessFlagBits::eColorAttachmentWrite, vk::AccessFlagBits::eShaderRead,
 			vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::PipelineStageFlagBits::eFragmentShader,
 			vk::ImageAspectFlagBits::eColor);
 
+		Image& bloomHalf = m_BloomHalfImages[frameSlot];
+		Image& bloomQuarter = m_BloomQuarterImages[frameSlot];
+		const vk::Extent2D halfExtent{ std::max(1u, extent.width / 2),
+			std::max(1u, extent.height / 2) };
+		const vk::Extent2D quarterExtent{ std::max(1u, halfExtent.width / 2),
+			std::max(1u, halfExtent.height / 2) };
+
+		const PostPushConstants postPush{
+			.frameSlot = frameSlot,
+			.invWidth  = 1.0f / static_cast<float>(extent.width),
+			.invHeight = 1.0f / static_cast<float>(extent.height),
+			.exposure  = exposure };
+
+		transitionSwapImage(commandBuffer, *bloomHalf.getHandle(),
+			vk::ImageLayout::eUndefined, vk::ImageLayout::eColorAttachmentOptimal,
+			vk::AccessFlagBits::eNone, vk::AccessFlagBits::eColorAttachmentWrite,
+			vk::PipelineStageFlagBits::eTopOfPipe, vk::PipelineStageFlagBits::eColorAttachmentOutput,
+			vk::ImageAspectFlagBits::eColor);
+
+		vk::RenderingAttachmentInfo bloomHalfAttachment{};
+		bloomHalfAttachment.imageView = *bloomHalf.getView();
+		bloomHalfAttachment.imageLayout = vk::ImageLayout::eColorAttachmentOptimal;
+		bloomHalfAttachment.loadOp = vk::AttachmentLoadOp::eDontCare;   // 全屏覆盖
+		bloomHalfAttachment.storeOp = vk::AttachmentStoreOp::eStore;
+
+		vk::RenderingInfo bloomHalfRendering{};
+		bloomHalfRendering.renderArea = vk::Rect2D{ vk::Offset2D{ 0, 0 }, halfExtent };
+		bloomHalfRendering.layerCount = 1;
+		bloomHalfRendering.colorAttachmentCount = 1;
+		bloomHalfRendering.pColorAttachments = &bloomHalfAttachment;
+
+		vk::Viewport halfViewport{};
+		halfViewport.width = static_cast<float>(halfExtent.width);
+		halfViewport.height = static_cast<float>(halfExtent.height);
+		halfViewport.minDepth = 0.0f;
+		halfViewport.maxDepth = 1.0f;
+		vk::Rect2D halfScissor{};
+		halfScissor.extent = halfExtent;
+
+		commandBuffer.beginRendering(bloomHalfRendering);
+		BeginDebugLabel(commandBuffer, "PostBloomBright");
+		commandBuffer.setViewport(0, halfViewport);
+		commandBuffer.setScissor(0, halfScissor);
+		commandBuffer.setCullMode(vk::CullModeFlagBits::eNone);
+		commandBuffer.setFrontFace(vk::FrontFace::eCounterClockwise);
+		commandBuffer.setPolygonModeEXT(vk::PolygonMode::eFill);
+		commandBuffer.setLineWidth(1.0f);
+		commandBuffer.setDepthTestEnable(vk::False);
+		commandBuffer.setDepthWriteEnable(vk::False);
+
+		auto bloomBrightShader = std::dynamic_pointer_cast<VulkanShader>(m_PostBloomBrightShader);
+		FS_CORE_ASSERT(bloomBrightShader, "PostBloomBright 不是 Vulkan 的");
+		const PipelineDesc bloomBrightDesc{
+			.vertexModule   = bloomBrightShader->module(),
+			.fragmentModule = bloomBrightShader->module(),
+			.vertexEntry    = bloomBrightShader->vertexEntry(),
+			.fragmentEntry  = bloomBrightShader->fragmentEntry(),
+			.vertexStride   = 0,
+			.colorFormat    = vk::Format::eR16G16B16A16Sfloat,
+			.depthFormat    = vk::Format::eUndefined
+		};
+		vk::raii::Pipeline& bloomBrightPipeline =
+			m_PipelineCache->GetOrCreate(bloomBrightDesc, bloomBrightShader->vertexInput());
+		commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *bloomBrightPipeline);
+		commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
+			m_PipelineCache->layout(), k_TextureSet, *m_TextureTableSet, nullptr);
+		commandBuffer.pushConstants<PostPushConstants>(m_PipelineCache->layout(),
+			vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0, postPush);
+		commandBuffer.draw(3, 1, 0, 0);
+
+		counters.pipelineBinds++;
+		counters.descriptorSetBinds++;
+		counters.pushConstantCalls++;
+
+		EndDebugLabel(commandBuffer);
+		commandBuffer.endRendering();
+
+		transitionSwapImage(commandBuffer, *bloomHalf.getHandle(),
+			vk::ImageLayout::eColorAttachmentOptimal, vk::ImageLayout::eShaderReadOnlyOptimal,
+			vk::AccessFlagBits::eColorAttachmentWrite, vk::AccessFlagBits::eShaderRead,
+			vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::PipelineStageFlagBits::eFragmentShader,
+			vk::ImageAspectFlagBits::eColor);
+
+		// ---- post pass 2:bloomHalf -> bloomQuarter(1/4),4 tap 降采样 ----
+		transitionSwapImage(commandBuffer, *bloomQuarter.getHandle(),
+			vk::ImageLayout::eUndefined, vk::ImageLayout::eColorAttachmentOptimal,
+			vk::AccessFlagBits::eNone, vk::AccessFlagBits::eColorAttachmentWrite,
+			vk::PipelineStageFlagBits::eTopOfPipe, vk::PipelineStageFlagBits::eColorAttachmentOutput,
+			vk::ImageAspectFlagBits::eColor);
+
+		vk::RenderingAttachmentInfo bloomQuarterAttachment{};
+		bloomQuarterAttachment.imageView = *bloomQuarter.getView();
+		bloomQuarterAttachment.imageLayout = vk::ImageLayout::eColorAttachmentOptimal;
+		bloomQuarterAttachment.loadOp = vk::AttachmentLoadOp::eDontCare;   // 全屏覆盖
+		bloomQuarterAttachment.storeOp = vk::AttachmentStoreOp::eStore;
+
+		vk::RenderingInfo bloomQuarterRendering{};
+		bloomQuarterRendering.renderArea = vk::Rect2D{ vk::Offset2D{ 0, 0 }, quarterExtent };
+		bloomQuarterRendering.layerCount = 1;
+		bloomQuarterRendering.colorAttachmentCount = 1;
+		bloomQuarterRendering.pColorAttachments = &bloomQuarterAttachment;
+
+		vk::Viewport quarterViewport{};
+		quarterViewport.width = static_cast<float>(quarterExtent.width);
+		quarterViewport.height = static_cast<float>(quarterExtent.height);
+		quarterViewport.minDepth = 0.0f;
+		quarterViewport.maxDepth = 1.0f;
+		vk::Rect2D quarterScissor{};
+		quarterScissor.extent = quarterExtent;
+
+		commandBuffer.beginRendering(bloomQuarterRendering);
+		BeginDebugLabel(commandBuffer, "PostBloomDown");
+		commandBuffer.setViewport(0, quarterViewport);
+		commandBuffer.setScissor(0, quarterScissor);
+		commandBuffer.setCullMode(vk::CullModeFlagBits::eNone);
+		commandBuffer.setFrontFace(vk::FrontFace::eCounterClockwise);
+		commandBuffer.setPolygonModeEXT(vk::PolygonMode::eFill);
+		commandBuffer.setLineWidth(1.0f);
+		commandBuffer.setDepthTestEnable(vk::False);
+		commandBuffer.setDepthWriteEnable(vk::False);
+
+		auto bloomDownShader = std::dynamic_pointer_cast<VulkanShader>(m_PostBloomDownShader);
+		FS_CORE_ASSERT(bloomDownShader, "PostBloomDown 不是 Vulkan 的");
+		const PipelineDesc bloomDownDesc{
+			.vertexModule   = bloomDownShader->module(),
+			.fragmentModule = bloomDownShader->module(),
+			.vertexEntry    = bloomDownShader->vertexEntry(),
+			.fragmentEntry  = bloomDownShader->fragmentEntry(),
+			.vertexStride   = 0,
+			.colorFormat    = vk::Format::eR16G16B16A16Sfloat,
+			.depthFormat    = vk::Format::eUndefined
+		};
+		vk::raii::Pipeline& bloomDownPipeline =
+			m_PipelineCache->GetOrCreate(bloomDownDesc, bloomDownShader->vertexInput());
+		commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *bloomDownPipeline);
+		commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
+			m_PipelineCache->layout(), k_TextureSet, *m_TextureTableSet, nullptr);
+		commandBuffer.pushConstants<PostPushConstants>(m_PipelineCache->layout(),
+			vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0, postPush);
+		commandBuffer.draw(3, 1, 0, 0);
+
+		counters.pipelineBinds++;
+		counters.descriptorSetBinds++;
+		counters.pushConstantCalls++;
+
+		EndDebugLabel(commandBuffer);
+		commandBuffer.endRendering();
+
+		transitionSwapImage(commandBuffer, *bloomQuarter.getHandle(),
+			vk::ImageLayout::eColorAttachmentOptimal, vk::ImageLayout::eShaderReadOnlyOptimal,
+			vk::AccessFlagBits::eColorAttachmentWrite, vk::AccessFlagBits::eShaderRead,
+			vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::PipelineStageFlagBits::eFragmentShader,
+			vk::ImageAspectFlagBits::eColor);
+
+		// ---- post pass 3:16F 线性 + bloom composite -> ACES -> 手动编码,写 UNORM ----
 		transitionSwapImage(commandBuffer, *postLdr.getHandle(),
 			vk::ImageLayout::eUndefined, vk::ImageLayout::eColorAttachmentOptimal,
 			vk::AccessFlagBits::eNone, vk::AccessFlagBits::eColorAttachmentWrite,
@@ -1408,11 +1763,6 @@ namespace Fish {
 		commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *tonemapPipeline);
 		commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
 			m_PipelineCache->layout(), k_TextureSet, *m_TextureTableSet, nullptr);
-
-		const PostPushConstants postPush{
-			.frameSlot = frameSlot,
-			.invWidth  = 1.0f / static_cast<float>(extent.width),
-			.invHeight = 1.0f / static_cast<float>(extent.height) };
 		commandBuffer.pushConstants<PostPushConstants>(m_PipelineCache->layout(),
 			vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0, postPush);
 		commandBuffer.draw(3, 1, 0, 0);
@@ -1424,7 +1774,7 @@ namespace Fish {
 		EndDebugLabel(commandBuffer);
 		commandBuffer.endRendering();
 
-		// ---- post pass 2:编码空间 FXAA,写交换链 ----
+		// ---- post pass 4:编码空间 FXAA,写交换链 ----
 		transitionSwapImage(commandBuffer, *postLdr.getHandle(),
 			vk::ImageLayout::eColorAttachmentOptimal, vk::ImageLayout::eShaderReadOnlyOptimal,
 			vk::AccessFlagBits::eColorAttachmentWrite, vk::AccessFlagBits::eShaderRead,

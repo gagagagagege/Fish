@@ -10,7 +10,7 @@ namespace Fish {
 		uint32_t Width;
 		uint32_t Height;
 
-		WindowProps(const std::string& title = "Hazel Engine",
+		WindowProps(const std::string& title = "Fish",
 			uint32_t width = 1600,
 			uint32_t height = 900)
 			: Title(title), Width(width), Height(height)
@@ -27,6 +27,7 @@ namespace Fish {
 
 		virtual uint32_t GetWidth() const = 0;
 		virtual uint32_t GetHeight() const = 0;
+		virtual void SetTitle(const std::string& title) { (void)title; }
 
 		// Window attributes
 		virtual void SetEventCallback(const EventCallbackFn& callback) = 0;

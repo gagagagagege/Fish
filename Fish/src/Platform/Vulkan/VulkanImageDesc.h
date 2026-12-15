@@ -39,6 +39,7 @@ namespace Fish {
         ImageExtent  extent;
         ShadowFormat format;
         uint32_t     layerCount = 1;
+        bool         cube = false;   // true 时 layerCount 必须为 6,view 建成 eCube
     };
 
     // 离屏后处理的目标图:主 pass 写颜色,post pass 采样。mip / layer 固定 1。

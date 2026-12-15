@@ -5,6 +5,80 @@
 > 这个文件记"优化前"的数字;GPU-driven 和 HZB 做完后各加一节对比。
 > 测量日期:2026-12-09
 
+---
+
+# 当前 baseline（2026-12-15，LayerArena + 点光源 + 画面优化）
+
+> 这一天起作为 GPU-driven / HZB 的对照基线,之后不再改画面。
+> 运行 id:`out/diagnostics/20261215-050356-3f20`(25 秒,`WM_CLOSE` 正常退出,exit=0)。
+
+## 场景参数
+
+| 项 | 值 |
+|---|---|
+| 提交实例数 | 10,016(10,000 棋子 + 地面 + 9 面墙:4 外围 + 3 隔断 + 2 中央十字墙 + 2 顶 + 4 发光球) |
+| mesh / 贴图 | 53 / 2 张(棋盘 + 白) |
+| 几何合计 | 52,398 顶点 / 176,814 索引 / 58,938 三角形 |
+| 方向光 | 颜色 0.35,环境光默认 0.10 |
+| 级联阴影 | 0.1 / 30 / 110 / 320 m,分辨率 2048 / 4096 / 2048,PCF 近 4-tap / 中 4-tap / 远 1-tap |
+| 点光源 | 4 盏,淡黄色 (900, 840, 675),半径 70 m,512² cube 阴影(全部投影) |
+| 后处理 | 离屏 16F + 曝光(EV 0)+ ACES + 2 级 Bloom(阈值 1.0 / 强度 0.2)+ FXAA |
+| 画面开关 | 窗口 1600×900,Mailbox,present 无节流,相机固定 (40, 26, 44) |
+| 阴影投射剔除 | 方向光 3 级 + 点光每盏球-AABB,6 面复用逐物体 UBO offset |
+
+## 环境
+
+| 项 | 值 |
+|---|---|
+| 设备 | NVIDIA GeForce RTX 4060 Laptop GPU |
+| 驱动 | 610.352.0 / NVIDIA,Vulkan 1.4.341 |
+| 构建 | Release,验证层关闭 |
+| 样本 | 总 4,371 帧,计入 4,312 帧,0 hitch |
+| 验证层消息 | 0 |
+
+## 结果(p50)
+
+| 指标 | 数值 |
+|---|---|
+| 帧时 `wallInterval` | **5.333 ms**(约 187 FPS) |
+| CPU 录制 `record` | **3.855 ms** |
+| CPU 等待 fence `waitFence` | 0.131 ms |
+| CPU 提交 `submit` | 0.040 ms |
+| present | 0.200 ms |
+| GPU `gpuTotal` | **5.291 ms** |
+| CPU 忙碌占比 | 73.5% |
+| 提交实例 `inputItems` | 10,016 |
+| 主 pass `drawnMain` | 10,016 |
+| 阴影 pass `drawnShadow` | 23,002 |
+| `indexedDraws` | 33,018 |
+| `descriptorSetBinds` | 33,024 |
+| `pipelineBinds` / `pipelineSwitches` | 6 / 1 |
+| `pushConstantCalls` | 31 |
+| `barriers` | 25 |
+| 顶点输入(每帧) | 114,957,330 |
+| 三角形输入(每帧) | 38,319,110 |
+| VS / FS 调用(每帧) | 40,384,479 / 5,811,504 |
+| 显存峰值 | 206,259,200 B(约 196.7 MB),结束时 current=0,pending=0 |
+
+## 结论
+
+- 现在 **GPU 也更忙了**:`gpuTotal` 5.29 ms 与帧时 5.33 ms 基本贴住;CPU 录制 3.85 ms 仍是大头之一。两类工作叠加在同一个帧周期里。
+- draw 数从旧 LayerField 的 17,092 涨到 **33,018**(主 pass 10,016 + 方向光级联 + 4 盏点光 × 6 面 cube);描述符绑定 33,024 次,`pushConstantCalls` 31 次(3 级联 + 24 个 cube 面 + 4 个后处理/主 pass 之外)。
+- 逐物体 UBO 环:点光 cube 每个实例每盏只推一次、6 面复用;方向光级联和主 pass 仍是逐实例推 + 动态绑定。
+- 阴影 pass 已经超过主 pass 的 draw 数(23,002 vs 10,016);这是 GPU-driven 要优先处理的列表(reduce draw call + 用实例/间接 draw)。
+- GPU `inputVertices` 1.15 亿/帧,主要来自阴影 pass 重复画 10k 棋子;后续 GPU-driven 应同时关注阴影列表的重复提交。
+- 与 2026-12-09 的 LayerField 数字**不可直接对比**(场景、光源、后处理、阴影策略都变了)。
+
+## 已知边界
+
+- 画面验收只做真人开窗目视,"发光球、顶、点光阴影、Bloom" 没有逐像素比对。
+- 点光阴影像素级 bias/法线偏移调过一轮,极近接触处仍可能有轻微悬空。
+- `out/diagnostics` 目录里同时有旧场景的运行;对比时以 `runId` 为准。
+
+---
+
+# 历史 baseline：LayerField（2026-12-09）
+
 ## 场景参数
 
 | 项 | 值 |

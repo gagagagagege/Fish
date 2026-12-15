@@ -35,7 +35,8 @@ private:
 
 	glm::mat4 Place(const glm::vec3& position, float yawDegrees, float scale) const;
 	void Add(Fish::MeshId mesh, const glm::mat4& transform, const Material& material,
-		const glm::vec4& color, bool castsShadow = true);
+		const glm::vec4& color, bool castsShadow = true,
+		const glm::vec3& emissive = glm::vec3(0.0f));
 
 	void BuildArena();
 

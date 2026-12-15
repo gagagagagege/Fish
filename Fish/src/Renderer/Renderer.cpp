@@ -9,6 +9,8 @@
 
 #include "Diagnostics/Profiler.h"
 
+#include <algorithm>
+#include <cmath>
 #include <map>
 #include <utility>
 
@@ -71,9 +73,29 @@ namespace Fish {
 		s_SceneData->CurrentLight = light;
 	}
 
+	void Renderer::SetPointLights(const std::vector<PointLight>& lights)
+	{
+		if (lights.size() > k_MaxPointLights) {
+			static bool warned = false;
+			if (!warned) {
+				FS_CORE_WARN("SetPointLights: 点光数量 {} 超过上限 {},多余的已忽略",
+					lights.size(), k_MaxPointLights);
+				warned = true;
+			}
+		}
+		const size_t count = lights.size() < k_MaxPointLights
+			? lights.size() : static_cast<size_t>(k_MaxPointLights);
+		s_SceneData->PointLights.assign(lights.begin(), lights.begin() + count);
+	}
+
 	void Renderer::SetShadowSplits(const glm::vec4& splits)
 	{
 		s_SceneData->ShadowSplits = splits;
+	}
+
+	void Renderer::SetExposure(float ev)
+	{
+		s_SceneData->ExposureEV = ev;
 	}
 
 	void Renderer::EndScene()
@@ -120,8 +142,19 @@ namespace Fish {
 			s_RendererAPI->CullShadowCasters(s_DrawQueue, shadowCascades, shadowLists);
 		}
 
+		PointShadowFrameData pointShadow;
+		const uint32_t pointLightCount = static_cast<uint32_t>(
+			std::min(s_SceneData->PointLights.size(), static_cast<size_t>(k_MaxPointLights)));
+		for (uint32_t i = 0; i < pointLightCount; ++i) {
+			s_RendererAPI->FitPointLightFaces(s_SceneData->PointLights[i],
+				pointShadow.faceVPs[i]);
+		}
+		s_RendererAPI->CullPointShadowCasters(s_DrawQueue, s_SceneData->PointLights,
+			pointShadow.casterLists);
+
 		s_RendererAPI->DrawFrame(s_DrawQueue, s_SceneData->CurrentLight,
-			cameraVPs, cameraPositions, s_SceneData->PassCameras, shadowCascades, shadowLists);
+			cameraVPs, cameraPositions, s_SceneData->PassCameras, shadowCascades, shadowLists,
+			std::exp2(s_SceneData->ExposureEV), s_SceneData->PointLights, pointShadow);
 		s_DrawQueue.clear();
 	}
 

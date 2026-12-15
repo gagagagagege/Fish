@@ -25,6 +25,8 @@ namespace Fish {
 		// 材质参数,主 pass 的 GGX 用。默认是粗糙电介质。
 		float       roughness   = 0.5f;
 		float       metallic    = 0.0f;
+		// 自发光颜色(线性),直接加到 lit.slang 输出上,不受光照/阴影影响。
+		glm::vec3   emissive    = glm::vec3(0.0f);
 		// false 的实例不进阴影 pass,主 pass 照常画。默认投影;
 		// 2D 精灵和只接收的平面要显式标 false。
 		bool        castsShadow = true;

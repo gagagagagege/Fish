@@ -30,6 +30,11 @@ namespace Fish {
 		PerspectiveCamera& GetCamera() { return m_Camera; }
 		const PerspectiveCamera& GetCamera() const { return m_Camera; }
 
+		// 当前相机位姿(每帧更新后的值)。
+		const glm::vec3& GetPosition() const { return m_Position; }
+		float GetYaw() const { return m_Yaw; }
+		float GetPitch() const { return m_Pitch; }
+
 	private:
 		bool OnWindowResized(WindowResizeEvent& e);
 

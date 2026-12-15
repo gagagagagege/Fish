@@ -1,0 +1,125 @@
+12.10
+
+核心要做的事:把 draw(绘制) 的决定从 CPU 搬到 GPU
+
+1.instancing(实例化)
+共用同一个网格模型，但各自拥有不同位置/颜色/材质的instance合并到一次draw
+逐实例数据有两条路：
+- 顶点属性 + divisor = 1（每实例前进一个元素），由输入装配单元按 gl_InstanceIndex 取。
+- SSBO(存储缓冲对象) + 着色器里用 gl_InstanceIndex 自己索引。这个要求数据存储按照SOA安排
+
+-------------------------------------------------------------------
+2.indirect draw(间接绘制)
+CPU 把不同物体的参数全部写进显存里的一块 Buffer（VkBuffer），CPU 自己只发 1 次命令,gpu到那块显存中去,做之前有cpu来做的那些独立的 Draw Call 动作
+间接绘制只治 CPU，不治 GPU,drawcall的数量并不会减少,而是变成由gpu承担了
+
+-------------------------------------------------------------------
+3. compute culling(计算剔除)
+它本质上就是一个 “过滤器”：
+输入：几千上万个物体的实例数据（位置、矩阵、材质等） + 相机的视锥平面（6个面）。
+
+处理：Compute Shader 启动成千上万个线程，每个线程算一个物体。
+
+输出：
+可见实例列表（压缩后的下标）：告诉后面的渲染管线，哪些物体还活着。
+间接命令（Indirect Command）：一条VkDrawIndexedIndirectCommand间接命令。
+计数器（Visible Count）：告诉 vkCmdDrawIndexedIndirectCount 最终要画几个
+
+操作处理:
+a.写入可见性列表的时候,不是每个线程算出来一次可见性,就写到数组里面,而是通过利用 GPU 的 Wave Intrinsics。一个 Warp（32个线程）先内部开个会（算前缀和），发现只有 10 个可见。Warp 的 Leader 去找全局只加一次 atomicAdd(counter, 10)，拿到起始位置。然后这 10 个可见的线程，顺次挨着写入。把 32 次争抢，降到了 1 次争抢。
+
+b.剔除算法需要的AABB包围盒,可以单独存储来到一个数组,不用遍历整个ubo,能显著降低带宽
+
+c.computeShader和graphicsShader之间必须要加屏障,graphicsShader必须要等computeShader工作结束后才能开始
+
+-------------------------------------------------------------------
+4. multi-draw indirect(多重间接绘制)
+开了这个特性之后,cpu侧的一条indirectDrawCommand才能调用多条gpudrawcall
+能减少cpu侧的指令数到1,但是不管gpu侧的指令数
+降低gpu侧的指令数需要尽量合并mesh,增大instanceCount
+
+-------------------------------------------------------------------
+5. bindless(无绑定)
+描述符数组 + updateAfterBind(绑定后更新)，材质/贴图号作为数据传进 shader。
+
+texture,sampler不用逐次绑定,只用绑定一次整个数组
+
+NonUniformResourceIndex（非一致资源索引）的必要性:
+如果一个warp里面的这 32 个线程通过 Bindless 索引去取纹理，这 32 个线程可能取了 32 张不同的图,硬件原本的 Texture Unit（TMU）是假设大家读同一张图来优化的。现在大家读不同的图，硬件会报错或性能大跌。
+在 Shader 里写成 texture(textures[NonUniformResourceIndex(matId)], uv)。这相当于告诉编译器：“我知道这 32 个线程的索引不一样，请生成能处理这种发散访问的底层代码。”
+
+现在的环形缓冲UBO还是需要逐实例绑定,每次要更新binding里面的dynamicOffset
+换用SSBO + gl_InstanceIndex（无绑定）
+抛弃 UBO：把所有物体的数据（Model 矩阵、材质 ID）当作一个大数组，放进一个 Storage Buffer (SSBO)。
+描述符集只绑一次：整个渲染循环，只调用一次 vkCmdBindDescriptorSets，把这个 SSBO 绑在 set = 0。
+Indirect Draw：调用一次 vkCmdDrawIndexedIndirect，instanceCount = 10000。
+Shader 内部寻址：在顶点着色器里，直接利用 GPU 内置的实例编号去 SSBO 里取数据。
+
+-------------------------------------------------------------------
+6. persistent threads(持久线程)
+固定发 SM 数 × 每 SM 常驻 warp 数 量级的线程，每个线程从全局队列循环取实例号，直到队列空。
+
+他解决了什么问题:
+Launch 开销：如果你每帧要更新 200 万个粒子，然后在渲染前，你可能要连续下发好几个 Compute Pass（更新速度、更新位置、碰撞检测）。每次 Dispatch 都有硬件调度成本。用持久线程，只发一次，内部循环干活。
+
+数量不定的动态负载：假设你在做极其复杂的物理模拟，每一帧存活的粒子数量从 10 万突变到 100 万。如果用普通 Dispatch，你每次都要等 CPU 去算数量，再告诉 GPU 启动多少个组。如果是 Persistent Threads，GPU 自己拿着全局计数器去抢，有多少抢多少，完美消灭“尾部效应”。
+
+但是现在Fish用不上,场景复杂度还远远不够
+
+-------------------------------------------------------------------
+7. CPU→GPU 提交链路和同步
+
+CPU:
+记录脏实例,更新场景
+记录dispatch
+记录indirectDrawCall
+提交一次
+
+GPU:
+compute:读实例表,视锥平面,写可见列表,间接命令,可见实例数
+barrier:两种掩码
+             a.StageBarrier:srcStageBarrier,dstStageBarrier规定了src的工作必须要在dst完成之后才能开始
+             b.AccessBarrier:同样是src和dst,是作用在buffer上的,一般规定写入完成之后才能做读取操作
+两种掩码配合保证了compute和draw的严格顺序
+draw：读indirect-drawcall,按照实例索引读数据
+
+其中记录间接命令的buffer的usage要既能被compute写,也能被graphicsPipeline读
+
+IndirectCount计数器要在compute之前清零
+-------------------------------------------------------------------
+8.indirect dispatch(间接派发)
+什么时候要用:
+两阶段 Compute 任务,阶段一剔除,然后直接交到阶段2的物理计算,这时候需要indirect dispatch来交接告诉阶段2,它的工作量是多少
+
+和前面的持久线程一样,这个技术目前没必要用
+任务数量完全由 GPU 在运行中动态算出来的（比如碰撞后的碎片数量、视锥剔除后可见的 Cluster 数量）时候再开
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

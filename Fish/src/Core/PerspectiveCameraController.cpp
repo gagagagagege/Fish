@@ -11,7 +11,7 @@
 #include <cmath>
 
 namespace {
-	constexpr float k_MoveSpeed        = 6.0f;    // 世界单位/秒(原 5.0,快 1.2 倍)
+	constexpr float k_MoveSpeed        = 15.0f;   // 世界单位/秒(原 6.0,调成 2.5 倍)
 	constexpr float k_MouseSensitivity = 0.15f;  // 度/像素
 	constexpr float k_FovSpeed         = 60.0f;  // 度/秒
 	constexpr float k_MinFov           = 10.0f;

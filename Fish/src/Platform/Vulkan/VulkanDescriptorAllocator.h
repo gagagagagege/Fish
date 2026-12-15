@@ -25,12 +25,16 @@ namespace Fish {
 	inline constexpr uint32_t k_TextureSamplerBinding = 1;   // SamplerState samplers[]
 	// 三张级联阴影图走描述符数组,不是纹理数组 —— 三档分辨率不同。
 	inline constexpr uint32_t k_ShadowImageBinding          = 2;  // Texture2D<float> shadowMaps[3]
-	inline constexpr uint32_t k_ShadowSamplerBinding        = 3;  // nearest
 	inline constexpr uint32_t k_ShadowSamplerLinearBinding  = 4;  // linear
-	// post 的两张离屏图。每帧槽一个元素,下标是帧槽号。
+	// post 的离屏图。每帧槽一个元素,下标是帧槽号。
 	inline constexpr uint32_t k_PostColorImagesBinding      = 5;  // 16F,主 pass 写
 	inline constexpr uint32_t k_PostLdrImagesBinding        = 6;  // UNORM,tonemap 写
 	inline constexpr uint32_t k_PostSamplerBinding          = 7;
+	inline constexpr uint32_t k_BloomHalfImagesBinding      = 8;  // 16F,1/2 分辨率 bloom
+	inline constexpr uint32_t k_BloomQuarterImagesBinding   = 9;  // 16F,1/4 分辨率 bloom
+	// 点光 cube 阴影:4 张 cube 图 + 一个 ClampToEdge 比较采样器。
+	inline constexpr uint32_t k_PointShadowImagesBinding    = 10; // TextureCube<float> pointShadowMaps[4]
+	inline constexpr uint32_t k_PointShadowSamplerBinding   = 11;
 
 	// 两张表的格数上界。实际各取 min(设备 limit, 这个数),见 sampledImageTableSize()
 	// / samplerTableSize()。shader 写的是运行时数组,不带长度 —— 这些数只出现在

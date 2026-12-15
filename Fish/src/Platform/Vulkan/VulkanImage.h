@@ -48,9 +48,11 @@ namespace Fish {
 		uint32_t                getMipLevels() const { return m_mipLevels; }
 
 		// aspect 由 format 推:深度格式给 eDepth,其余给 eColor。
-		// 交换链也调这个函数,所以后两个参数有默认值。
+		// 交换链也调这个函数,所以后几个参数有默认值。
+		// viewType=e2D + baseArrayLayer 可以建 cube 的单面 view;eCube 建采样用 cube view。
 		static vk::raii::ImageView createView(vk::Image const& image, vk::Format format, vk::raii::Device& device,
-			uint32_t levelCount = 1, uint32_t layerCount = 1);
+			uint32_t levelCount = 1, uint32_t layerCount = 1,
+			vk::ImageViewType viewType = vk::ImageViewType::e2D, uint32_t baseArrayLayer = 0);
 
 		//移动语义--------------
 		Image(const Image&) = delete;
@@ -84,7 +86,8 @@ namespace Fish {
 	private:
 		//三个构造函数共用的创建步骤:建图、分配显存、建 view
 		void create(vk::Extent2D extent, vk::Format format, vk::ImageUsageFlags usage,
-			uint32_t mipLevels, uint32_t layerCount, VulkanContext* context);
+			uint32_t mipLevels, uint32_t layerCount, VulkanContext* context,
+			bool cubeCompatible = false);
 		void ReleaseMemoryAccounting();
 
 		//声明顺序,销毁逆序

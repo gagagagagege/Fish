@@ -7,6 +7,7 @@ struct PostPushConstants {
     uint  frameSlot;
     float invWidth;
     float invHeight;
+    float exposure;    // 与 tonemap 的 push constant 布局保持一致,本 pass 不使用
 };
 [[vk::push_constant]] ConstantBuffer<PostPushConstants> pc;
 

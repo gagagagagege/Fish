@@ -1,0 +1,38 @@
+12.15
+
+1.曝光
+优化的问题:之前固定 ACES，整体亮度没有旋钮
+改动:PostPushConstants 加 exposure，tonemap 里 ACES(hdr*exposure)；Renderer::SetExposure(ev) 存 SceneData，初始 EV=0 画面不变
+
+2.阴影核
+优化的问题:一级级联 25 次 nearest 比较
+改动:近档改 linear 4 tap(±1 texel)，删掉不用的 nearest 采样器
+坑:描述符 layout 是 shader 反射生成的，binding 3 没人用被优化掉，C++ 还在写 binding 3 导致崩；C++ 侧一起删掉
+
+3.Bloom
+优化的问题:没有泛光
+改动:阈值1.0/软膝0.1 降到1/2，再降到1/4，tonemap 里乘0.2加回 HDR；set1 加 binding8/9。各向异性过滤本来就开着，MSAA 跳过
+
+4.级联阴影
+优化的问题:一级改成239.85m后近处精度掉(纹素 2cm->25cm)；之前远档1024覆盖48~220m纹素53cm，墙边锯齿明显
+改动:分界改 0.1/30/110/320，分辨率改 2048/4096/2048(纹素约3.7/6.6/38cm)
+
+5.点光源+cube阴影
+实现:最多4盏全部投影，512 cube；LightCascadeUbo 尾部追加到1968B(灯数据+24个面VP)；set1 加 binding10/11；每盏6面阴影 pass；lit.slang 按方向选面再用面VP投影ref(方案B)
+
+疑问和解答:
+1.为什么不开SSBO:4盏固定1.7KB只读数据UBO够用，改动小；SSBO可读写原子大容量，等灯多/GPU生成列表/Forward+再换
+2.灯数提前定:shader数组长度编译期常量要定上限，实际数量用 count 运行期控制
+3.深度存法:A写SV_Depth线性距离但关early-Z；B正常光栅化写投影z，主pass自己选面投影出ref保留early-Z，选B
+4.环形缓冲:灯只在全局UBO存一份，所有实例共享；环形缓冲存每个实例自己的model等，容量是一帧最多Push多少次；点光多画的是实例不是灯数据
+5.两光叠加:albedo/N/V/F0共享，每盏灯各自算L/H/F/kD/NdotL/shadow累加，环境光算一次，曝光ACES最后只做一次
+6.墙上一条一条:自阴影acne，灯离墙0.8m墙自己也在阴影图里，加方向光同款法线偏移后消失
+
+6.场景
+两堵隔断(北/西)上各一块顶，宽175m、和墙同长、底面 y=23.2；4盏淡黄色点光在隔断/外围墙/顶的角上，半径70m，颜色(900,840,675)，发光球半径0.8m(sphere.obj + emissive字段，不投影)；方向光 1.0->0.35；背景 (0.16,0.16,0.17)；拆掉中央4面包围墙只留十字；相机速度 6->15
+
+7.baseline(Release 25秒)
+wall 5.333ms(187FPS)，record 3.855ms，gpuTotal 5.291ms，CPU忙碌73.5%
+drawnMain 10016，drawnShadow 23002，indexedDraws 33018，descriptorBinds 33024
+顶点输入1.15亿/帧，显存峰值196.7MB，hitch 0，验证层 0
+结论:GPU也贴上帧时了，阴影draw超过主pass，明天GPU-driven主要处理这些重复draw和逐实例绑定

@@ -1,0 +1,21 @@
+12.11
+问题,设计与回答,改进和收获
+1.shader里面一个warp要处理什么,关系到怎样的数据布局
+compute culling(计算剔除):32 个实例
+vertex shader(顶点着色器):32 个顶点，通常来自同一个实例（网格顶点数 ≥ 32 时）
+fragment shader(片元着色器):32 个片元，通常来自同一个三角形附近的 2×2 quad(四元组)
+
+2.warp的波内函数都是要显式写出来的
+WaveActiveSum(val)
+WavePrefixSum(val)
+WaveActiveAllTrue(val)
+WaveReadLaneAt(val, laneIndex)
+
+3.Vec3索引为什么会定位失败
+
+5.aabb上传到GPU的时候是局部空间的还是世界空间的(谁来算),以及是否要标记静态和动态实例来做预计算:
+现在场景纯静态,先全部做预计算,等到有动态实例的场景时再做改进
+
+6.输入按 mesh 排序，不等于输出（可见列表）按 mesh 有序:
+shader在做可见性裁剪的时候,只要一个warp做完了就登记,所以登记的meshid并不是输入时候的排好的id顺序
+

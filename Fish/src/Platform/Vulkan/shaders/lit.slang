@@ -13,6 +13,7 @@ struct ObjectUbo {
     float    roughness;      // 96
     float    metallic;       // 100
     float4x4 normalMatrix;   // 112,std140 的 16B 对齐
+    float3   emissive;       // 176,自发光
 };
 [[vk::binding(0, 0)]] ConstantBuffer<ObjectUbo> ubo;
 
@@ -22,6 +23,11 @@ struct MainCameraUbo {
 };
 [[vk::binding(0, 2)]] ConstantBuffer<MainCameraUbo> mainCamera;
 
+struct PointLightUbo {
+    float4 positionRadius;    // xyz = 世界空间位置,w = 半径
+    float4 color;             // rgb = 颜色(强度已乘进来),w = 1
+};
+
 struct LightCascadeUbo {
     float4x4 cascadeVP[3];
     float4   splits;         // near, split0, split1, far
@@ -30,14 +36,18 @@ struct LightCascadeUbo {
     float4   lightDirection; // xyz = 世界空间光传播方向
     float4   lightColor;
     float4   ambientColor;
+    uint     pointLightCount;
+    PointLightUbo pointLights[4];
+    float4x4 pointFaceVP[24];
 };
 [[vk::binding(1, 2)]] ConstantBuffer<LightCascadeUbo> lightCascade;
 
 [[vk::binding(0, 1)]] Texture2D<float4>       textures[];
 [[vk::binding(1, 1)]] SamplerState            samplers[];
 [[vk::binding(2, 1)]] Texture2D<float>        shadowMaps[3];
-[[vk::binding(3, 1)]] SamplerComparisonState  shadowSamplerNearest;
 [[vk::binding(4, 1)]] SamplerComparisonState  shadowSamplerLinear;
+[[vk::binding(10, 1)]] TextureCube<float>     pointShadowMaps[4];
+[[vk::binding(11, 1)]] SamplerComparisonState pointShadowSampler;
 
 struct VSInput {
     float3 inPosition;
@@ -66,19 +76,16 @@ VSOutput vertMain(VSInput input) {
     return output;
 }
 
-// 近档:nearest 5×5,25 次比较。
-float PCF_Nearest5x5(int index, float2 uv, float ref, float2 texelUv) {
+// 近档:linear 4 次 tap,偏移 ±1 texel,有效覆盖约 4×4~5×5。
+float PCF_LinearNear(int index, float2 uv, float ref, float2 texelUv) {
     Texture2D<float> map = shadowMaps[NonUniformResourceIndex(index)];
+    const float2 o = texelUv;
     float sum = 0.0;
-    [unroll]
-    for (int y = -2; y <= 2; ++y) {
-        [unroll]
-        for (int x = -2; x <= 2; ++x) {
-            sum += map.SampleCmpLevelZero(shadowSamplerNearest,
-                uv + float2(x, y) * texelUv, ref);
-        }
-    }
-    return sum / 25.0;
+    sum += map.SampleCmpLevelZero(shadowSamplerLinear, uv + float2( o.x,  o.y), ref);
+    sum += map.SampleCmpLevelZero(shadowSamplerLinear, uv + float2(-o.x,  o.y), ref);
+    sum += map.SampleCmpLevelZero(shadowSamplerLinear, uv + float2( o.x, -o.y), ref);
+    sum += map.SampleCmpLevelZero(shadowSamplerLinear, uv + float2(-o.x, -o.y), ref);
+    return sum * 0.25;
 }
 
 // 中档:linear 3×3,4 次 tap。
@@ -115,7 +122,7 @@ float EvaluateCascade(int index, float3 worldPos, float3 N, float c) {
 
     const float2 texelUv = lightCascade.invResolutions[index];
     if (index == 0)
-        return PCF_Nearest5x5(index, uv, ref, texelUv);
+        return PCF_LinearNear(index, uv, ref, texelUv);
     if (index == 1)
         return PCF_Linear3x3(index, uv, ref, texelUv);
     return PCF_Linear2x2(index, uv, ref);
@@ -233,8 +240,71 @@ float4 fragMain(VSOutput vertIn) : SV_TARGET {
 
     // 旧公式的漫反射没有 1/PI,这里把光强乘 PI 保持同样的曝光。
     const float3 radiance = lightCascade.lightColor.rgb * k_Pi;
-    const float3 direct = (kD * albedo.rgb / k_Pi + specular) * radiance * NdotL * shadow;
-    const float3 ambient = kD * albedo.rgb * lightCascade.ambientColor.rgb;
+    float3 direct = (kD * albedo.rgb / k_Pi + specular) * radiance * NdotL * shadow;
 
-    return float4(direct + ambient, albedo.a);
+    // ---- 逐盏点光:直接光贡献累加到 direct ----
+    for (uint i = 0; i < lightCascade.pointLightCount; ++i) {
+        const float3 lightPos = lightCascade.pointLights[i].positionRadius.xyz;
+        const float radius = lightCascade.pointLights[i].positionRadius.w;
+        const float3 toLight = lightPos - vertIn.fragWorldPos;
+        const float d2 = dot(toLight, toLight);
+        const float r2 = radius * radius;
+        if (d2 <= 1e-8 || d2 >= r2)
+            continue;
+
+        const float d = sqrt(d2);
+        const float3 Lp = toLight / d;
+        const float q = d2 / r2;
+        const float window = saturate(1.0 - q * q);
+        const float attenuation = window * window / max(d2, 1e-4);
+
+        // 方案 B:按方向选 cube 面,再用该面的 VP 投影出与阴影图同尺度的深度。
+        // 和方向光级联一样先做法线偏移,压掉墙面贴近灯时的自阴影 acne。
+        const float3 dirFromLight = -Lp;
+        const float3 dirAbs = abs(dirFromLight);
+        const float majorAxis = max(dirAbs.x, max(dirAbs.y, dirAbs.z));
+        const float worldTexel = 2.0 * d * majorAxis / 512.0;
+        const float c = clamp(dot(N, Lp), 0.2, 1.0);
+        const float normalOffset = worldTexel * sqrt(1.0 - c * c) / c;
+        const float3 shadowWorld = vertIn.fragWorldPos + N * normalOffset;
+
+        const float3 shadowToLight = lightPos - shadowWorld;
+        const float3 shadowDirToFrag = -normalize(shadowToLight);
+        const float3 a = abs(shadowDirToFrag);
+        uint face;
+        if (a.x >= a.y && a.x >= a.z)
+            face = (shadowDirToFrag.x > 0.0) ? 0u : 1u;
+        else if (a.y >= a.z)
+            face = (shadowDirToFrag.y > 0.0) ? 2u : 3u;
+        else
+            face = (shadowDirToFrag.z > 0.0) ? 4u : 5u;
+
+        const float4 clip = mul(lightCascade.pointFaceVP[i * 6 + face],
+            float4(shadowWorld, 1.0));
+        const float ref = clip.z / clip.w - 1e-4;
+        const float pointShadow = pointShadowMaps[NonUniformResourceIndex(i)]
+            .SampleCmpLevelZero(pointShadowSampler, shadowDirToFrag, ref);
+
+        const float NdotLp = saturate(dot(N, Lp));
+        const float3 Hp = normalize(V + Lp);
+        const float3 Fp = FresnelSchlick(saturate(dot(Hp, V)), F0);
+        const float3 kDp = (1.0 - Fp) * (1.0 - metallic);
+        const float3 specP = DistributionGGX(N, Hp, alpha)
+            * VisibilitySmithGGXCorrelated(NdotV, NdotLp, alpha) * Fp;
+        const float3 radianceP = lightCascade.pointLights[i].color.rgb * k_Pi * attenuation;
+        direct += (kDp * albedo.rgb / k_Pi + specP) * radianceP * NdotLp * pointShadow;
+    }
+    // 环境光按法线朝上/朝下分两档:朝上取满值,朝下取 0.25 倍。
+    // 只改方向权重,不加资源和 UBO 字段;0.25 是 shader 常量。
+    const float hemi = saturate(N.y * 0.5 + 0.5);
+    const float3 ambient = kD * albedo.rgb * lightCascade.ambientColor.rgb
+        * lerp(0.25, 1.0, hemi);
+    // 金属的 kD 为 0,没有这一项时背光处只剩纯黑。环境色沿用 ambientColor。
+    const float3 envSpecular = F0 * lightCascade.ambientColor.rgb;
+    // 距离雾:视深三次方混向灰白;250 m 处 fog = 1,和阴影 far 解耦。
+    const float fog = saturate(viewDepth / 250.0);
+    const float3 fogColor = float3(0.8, 0.8, 0.8);
+    const float3 color = lerp(direct + ambient + envSpecular + ubo.emissive, fogColor, fog * fog * fog);
+
+    return float4(color, albedo.a);
 }

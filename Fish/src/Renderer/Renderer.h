@@ -29,8 +29,14 @@ namespace Fish {
 		// 方向光跨帧保留:不调就沿用上一次的值,SceneData 里有一份默认光。
 		static void SetLight(const Light& light);
 
+		// 点光整份替换,跨帧保留;超过 k_MaxPointLights 的部分截断并警告一次。
+		static void SetPointLights(const std::vector<PointLight>& lights);
+
 		// 阴影级联分界:near, split0, split1, far。不调就用 0.1/8/24/60。
 		static void SetShadowSplits(const glm::vec4& splits);
+
+		// 曝光,单位 EV(曝光值):线性系数 = 2^ev。不调就用 0 (系数 1)。
+		static void SetExposure(float ev);
 
 		static void EndScene();
 		static void Submit(const Instance& instance);
@@ -78,7 +84,9 @@ namespace Fish {
 			std::vector<Camera*>                    Cameras;
 			std::array<CameraId, k_RenderPassCount> PassCameras;
 			Light                                   CurrentLight;
+			std::vector<PointLight>                 PointLights;
 			glm::vec4                               ShadowSplits{ 0.1f, 8.0f, 24.0f, 60.0f };
+			float                                   ExposureEV{ 0.0f };
 		};
 
 		static SceneData* s_SceneData;

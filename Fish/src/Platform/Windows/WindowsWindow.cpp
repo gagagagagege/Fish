@@ -170,4 +170,9 @@ namespace Fish {
 		// DISABLED 之下 GLFW 报的是虚拟坐标,可以一直增长到窗口外,鼠标位移不会断。
 		glfwSetInputMode(m_Window, GLFW_CURSOR, locked ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
 	}
+
+	void WindowsWindow::SetTitle(const std::string& title)
+	{
+		glfwSetWindowTitle(m_Window, title.c_str());
+	}
 }

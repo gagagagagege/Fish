@@ -13,6 +13,11 @@ struct ObjectUbo {
 };
 [[vk::binding(0, 0)]] ConstantBuffer<ObjectUbo> ubo;
 
+struct PointLightUbo {
+    float4 positionRadius;
+    float4 color;
+};
+
 struct LightCascadeUbo {
     float4x4 cascadeVP[3];
     float4   splits;
@@ -21,13 +26,22 @@ struct LightCascadeUbo {
     float4   lightDirection;
     float4   lightColor;
     float4   ambientColor;
+    uint     pointLightCount;
+    PointLightUbo pointLights[4];
+    float4x4 pointFaceVP[24];
 };
 [[vk::binding(1, 2)]] ConstantBuffer<LightCascadeUbo> lightCascade;
+
+float4x4 getShadowVP(uint index) {
+    if (index < 3)
+        return lightCascade.cascadeVP[index];
+    return lightCascade.pointFaceVP[index - 3];
+}
 
 [shader("vertex")]
 float4 vertMain(float3 inPosition : POSITION) : SV_Position {
     const float4 world = mul(ubo.model, float4(inPosition, 1.0));
-    return mul(lightCascade.cascadeVP[pc.cascadeIndex], world);
+    return mul(getShadowVP(pc.cascadeIndex), world);
 }
 
 [shader("fragment")]

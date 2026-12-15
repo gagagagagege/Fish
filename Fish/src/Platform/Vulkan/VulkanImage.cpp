@@ -73,7 +73,7 @@ namespace Fish {
 		create(vk::Extent2D{ desc.extent.width, desc.extent.height },
 			ToVkFormat(desc.format),
 			vk::ImageUsageFlagBits::eDepthStencilAttachment | vk::ImageUsageFlagBits::eSampled,
-			1, desc.layerCount, context);
+			1, desc.layerCount, context, desc.cube);
 	}
 
 	Image::Image(const PostMapDesc& desc, VulkanContext* context)
@@ -85,14 +85,23 @@ namespace Fish {
 
 	// 建图、分配显存、建 view。两边的差异全在参数里,这里不分支。
 	void Image::create(vk::Extent2D extent, vk::Format format, vk::ImageUsageFlags usage,
-		uint32_t mipLevels, uint32_t layerCount, VulkanContext* context)
+		uint32_t mipLevels, uint32_t layerCount, VulkanContext* context,
+		bool cubeCompatible)
 	{
+		if (cubeCompatible && (extent.width != extent.height || layerCount != 6))
+			throw std::invalid_argument("cube 图必须是正方形且 6 层");
+
 		m_extent = extent;
 		m_format = format;
 		m_mipLevels = mipLevels;
 
+		vk::ImageCreateFlags flags{};
+		if (cubeCompatible)
+			flags |= vk::ImageCreateFlagBits::eCubeCompatible;
+
 		// tiling 固定 eOptimal:CPU 摸不到,所以上传必须经 staging buffer。
 		vk::ImageCreateInfo imageInfo{
+			.flags = flags,
 			.imageType = vk::ImageType::e2D,
 			.format = format,
 			.extent = { extent.width, extent.height, 1 },
@@ -112,7 +121,8 @@ namespace Fish {
 		m_image.bindMemory(m_memory, 0);
 
 		// view 的层数跟图的 mip 层数走,array 层数跟图走 —— 少一样就采不到那部分内容。
-		m_view = createView(m_image, format, context->device, mipLevels, layerCount);
+		m_view = createView(m_image, format, context->device, mipLevels, layerCount,
+			cubeCompatible ? vk::ImageViewType::eCube : vk::ImageViewType::e2D, 0);
 
 		// 放到最后:构造函数中途抛异常时 ~Image 不会跑,这里还没记账,
 		// 不会留下一条无法释放的计数。
@@ -138,14 +148,15 @@ namespace Fish {
 	}
 
 	vk::raii::ImageView Image::createView(vk::Image const& image, vk::Format format, vk::raii::Device& device,
-		uint32_t levelCount, uint32_t layerCount)
+		uint32_t levelCount, uint32_t layerCount,
+		vk::ImageViewType viewType, uint32_t baseArrayLayer)
 	{
 		vk::ImageViewCreateInfo viewInfo{
 			.image = image,
-			.viewType = vk::ImageViewType::e2D,
+			.viewType = viewType,
 			.format = format,
 			.subresourceRange = {.aspectMask = AspectOf(format), .baseMipLevel = 0, .levelCount = levelCount,
-				.baseArrayLayer = 0, .layerCount = layerCount} };
+				.baseArrayLayer = baseArrayLayer, .layerCount = layerCount} };
 		return vk::raii::ImageView(device, viewInfo);
 	}
 

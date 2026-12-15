@@ -10,7 +10,7 @@ namespace Fish {
 
 	inline constexpr uint32_t k_ShadowCascadeCount = 3;
 	// 三档分辨率写死。改这里时 Vulkan 侧建图和读数都跟着走。
-	inline constexpr uint32_t k_ShadowCascadeResolutions[k_ShadowCascadeCount] = { 2048, 2048, 1024 };
+	inline constexpr uint32_t k_ShadowCascadeResolutions[k_ShadowCascadeCount] = { 2048, 4096, 2048 };
 
 	// 一档级联:主相机视深 [nearSplit, farSplit] 的那一段,拟合到一张正交光空间图。
 	// 不乘 k_FlipY —— 它渲染到深度图,不经过屏幕,和 ShadowCamera 的约定一致。

@@ -4,6 +4,7 @@
 
 #include "VulkanBuffer.h"
 
+#include "Renderer/Light.h"
 #include "glm/glm.hpp"
 
 #include <cstddef>
@@ -29,6 +30,7 @@ namespace Fish {
 		// std140 里 mat4 要 16B 对齐,104 补到 112。glm::mat4 默认 alignof 是 4,
 		// 不写 alignas 它会落在 104,和 shader 那份错开。
 		alignas(16) glm::mat4 normalMatrix;   // transpose(inverse(mat3(model)))
+		alignas(16) glm::vec3 emissive = glm::vec3(0.0f);   // 自发光颜色,加到输出
 	};
 
 	// 字段顺序和 offset 不能改:lit.slang / texture.slang / flat_color.slang 里那份
@@ -43,7 +45,8 @@ namespace Fish {
 	static_assert(offsetof(ObjectUbo, roughness) == 96, "ObjectUbo.roughness 不在 offset 96");
 	static_assert(offsetof(ObjectUbo, metallic) == 100, "ObjectUbo.metallic 不在 offset 100");
 	static_assert(offsetof(ObjectUbo, normalMatrix) == 112, "ObjectUbo.normalMatrix 不在 offset 112");
-	static_assert(sizeof(ObjectUbo) == 176, "ObjectUbo 不是 176 字节");
+	static_assert(offsetof(ObjectUbo, emissive) == 176, "ObjectUbo.emissive 不在 offset 176");
+	static_assert(sizeof(ObjectUbo) == 192, "ObjectUbo 不是 192 字节");
 
 	// 主相机的逐帧数据。set 2 binding 0。
 	struct MainCameraUbo
@@ -53,7 +56,15 @@ namespace Fish {
 	};
 	static_assert(sizeof(MainCameraUbo) == 80, "MainCameraUbo 不是 80 字节");
 
-	// 三档级联 + 光。set 2 binding 1。字段顺序必须和 lit.slang / shadow.slang 一致。
+	// 点光在 UBO 里的形状:两个 vec4 保证 std140 步长是 32 字节。
+	struct PointLightUbo
+	{
+		alignas(16) glm::vec4 positionRadius; // xyz = 世界空间位置,w = 半径
+		alignas(16) glm::vec4 color;          // rgb = 颜色(强度已乘进来),w = 1
+	};
+	static_assert(sizeof(PointLightUbo) == 32, "PointLightUbo 不是 32 字节");
+
+	// 三档级联 + 光 + 点光。set 2 binding 1。字段顺序必须和 lit.slang / shadow.slang 一致。
 	struct alignas(16) LightCascadeUbo
 	{
 		glm::mat4 cascadeVP[3];   // 192
@@ -62,9 +73,21 @@ namespace Fish {
 		glm::vec4 invResolutions; // 1 / 分辨率,PCF 的 uv 偏移用
 		glm::vec4 lightDirection; // xyz = 世界空间光传播方向
 		glm::vec4 lightColor;
-		glm::vec4 ambientColor;
+		glm::vec4 ambientColor;   // 272,结束于 288
+
+		// 以下只允许追加在尾部(shadow.slang 的原前缀不动)。
+		uint32_t pointLightCount = 0;
+		uint32_t pointLightPadding[3] = { 0, 0, 0 };
+		PointLightUbo pointLights[k_MaxPointLights];
+		glm::mat4 pointFaceVP[k_MaxPointLights * 6];
 	};
-	static_assert(sizeof(LightCascadeUbo) == 288, "LightCascadeUbo 不是 288 字节");
+	static_assert(offsetof(LightCascadeUbo, pointLightCount) == 288,
+		"pointLightCount 不在 offset 288");
+	static_assert(offsetof(LightCascadeUbo, pointLights) == 304,
+		"pointLights 不在 offset 304");
+	static_assert(offsetof(LightCascadeUbo, pointFaceVP) == 432,
+		"pointFaceVP 不在 offset 432");
+	static_assert(sizeof(LightCascadeUbo) == 1968, "LightCascadeUbo 不是 1968 字节");
 
 	// 阴影 pass 只剩一个级联编号。
 	struct PushConstants
@@ -80,8 +103,9 @@ namespace Fish {
 		uint32_t frameSlot = 0;
 		float    invWidth  = 0.0f;
 		float    invHeight = 0.0f;
+		float    exposure  = 1.0f;   // 线性曝光系数,CPU 端已由 EV 转成 exp2(ev)
 	};
-	static_assert(sizeof(PostPushConstants) == 12, "PostPushConstants 不是 12 字节");
+	static_assert(sizeof(PostPushConstants) == 16, "PostPushConstants 不是 16 字节");
 
 	// 环形缓冲的起始容量
 	inline constexpr uint32_t k_InitialObjectsPerFrame = 128;
@@ -129,7 +153,8 @@ namespace Fish {
 		uint32_t PushObjectUbo(const glm::mat4& model, const glm::vec4& color,
 			uint32_t texId, uint32_t samplerId,
 			uint32_t normalTexId, uint32_t normalSamplerId,
-			float roughness, float metallic);
+			float roughness, float metallic,
+			const glm::vec3& emissive = glm::vec3(0.0f));
 
 
 		FrameData(const FrameData&) = delete;

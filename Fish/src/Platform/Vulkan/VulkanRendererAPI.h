@@ -41,7 +41,10 @@ namespace Fish {
 			const std::vector<glm::vec3>& cameraPositions,
 			const std::array<CameraId, k_RenderPassCount>& passCameras,
 			const std::array<ShadowCascadeCamera, 3>& shadowCascades,
-			const std::array<std::vector<uint32_t>, 3>& shadowLists) override;
+			const std::array<std::vector<uint32_t>, 3>& shadowLists,
+			float exposure,
+			const std::vector<PointLight>& pointLights,
+			const PointShadowFrameData& pointShadow) override;
 		virtual void SubmitBatch(const DrawBatch& batch) override;
 
 		bool GetMeshBounds(MeshId id, glm::vec3& outMin, glm::vec3& outMax) const override;
@@ -168,16 +171,25 @@ namespace Fish {
 		// 三张级联阴影图不随交换链重建。格式 D32 只有深度 aspect,barrier 不用带 stencil。
 		void                     CreateShadowResources();
 		std::array<Image, 3>     m_ShadowImages;
-		vk::raii::Sampler        m_ShadowSamplerNearest = nullptr;
 		vk::raii::Sampler        m_ShadowSamplerLinear  = nullptr;
+		// 点光 cube 阴影:每盏一张 512² 6 层 D32 图(cube view 在 Image 里),
+		// 6 个面 view 单独存在这里给渲染用。
+		std::array<Image, k_MaxPointLights> m_PointShadowImages;
+		std::array<std::vector<vk::raii::ImageView>, k_MaxPointLights> m_PointShadowFaceViews;
+		vk::raii::Sampler        m_PointShadowSampler = nullptr;
 		Ref<Shader>              m_ShadowShader;
 		Ref<Shader>              m_PostTonemapShader;
 		Ref<Shader>              m_PostFxaaShader;
+		Ref<Shader>              m_PostBloomBrightShader;
+		Ref<Shader>              m_PostBloomDownShader;
 
 		// 离屏后处理目标,每个帧槽一张;swapchain 重建时按新 extent 重建。
 		// 16F 给主 pass 写线性 HDR;UNORM 给 tonemap pass 存手动编码的值。
 		std::vector<Image>       m_PostImages;
 		std::vector<Image>       m_PostLdrImages;
+		// Bloom 链:1/2 和 1/4 分辨率,每个帧槽一张。
+		std::vector<Image>       m_BloomHalfImages;
+		std::vector<Image>       m_BloomQuarterImages;
 		vk::raii::Sampler        m_PostSampler = nullptr;
 
 		// 已开始的帧数。只在等过当前帧槽的 fence 之后自增。

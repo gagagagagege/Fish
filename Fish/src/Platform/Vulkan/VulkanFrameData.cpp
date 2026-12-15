@@ -136,7 +136,8 @@ namespace Fish {
 	uint32_t FrameData::PushObjectUbo(const glm::mat4& model, const glm::vec4& color,
 		uint32_t texId, uint32_t samplerId,
 		uint32_t normalTexId, uint32_t normalSamplerId,
-		float roughness, float metallic)
+		float roughness, float metallic,
+		const glm::vec3& emissive)
 	{
 		// 法线矩阵每物体每帧算一次。mat4 只是容器,shader 只用左上 3×3。
 		const glm::mat4 normalMatrix = glm::mat4(glm::inverseTranspose(glm::mat3(model)));
@@ -144,7 +145,7 @@ namespace Fish {
 			.samplerId = samplerId, .normalTexId = normalTexId,
 			.normalSamplerId = normalSamplerId,
 			.roughness = roughness, .metallic = metallic,
-			.normalMatrix = normalMatrix };
+			.normalMatrix = normalMatrix, .emissive = emissive };
 		memcpy(static_cast<char*>(m_uboMappedBase) + m_objectCount * m_uboStride,
 			&data, sizeof(data));
 

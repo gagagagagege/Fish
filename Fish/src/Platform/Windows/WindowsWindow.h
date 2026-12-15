@@ -17,6 +17,7 @@ namespace Fish {
 		void SetVSync(bool enabled) override;
 		bool IsVSync() const override;
 		void SetCursorLocked(bool locked) override;
+		void SetTitle(const std::string& title) override;
 		void* GetNativeWindow()const override { return m_Window; }
 
 	private:

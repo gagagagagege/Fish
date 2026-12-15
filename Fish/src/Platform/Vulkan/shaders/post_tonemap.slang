@@ -7,11 +7,16 @@ struct PostPushConstants {
     uint  frameSlot;   // 选 postColor[] 里属于当前帧槽的那张
     float invWidth;
     float invHeight;
+    float exposure;    // 线性曝光系数,tonemap 前乘到 HDR 上
 };
 [[vk::push_constant]] ConstantBuffer<PostPushConstants> pc;
 
 [[vk::binding(5, 1)]] Texture2D<float4> postColor[2];
+[[vk::binding(8, 1)]] Texture2D<float4> bloomHalf[2];
+[[vk::binding(9, 1)]] Texture2D<float4> bloomQuarter[2];
 [[vk::binding(7, 1)]] SamplerState      postSampler;
+
+static const float k_BloomIntensity = 0.2;
 
 struct VSOutput {
     float4 pos : SV_Position;
@@ -42,7 +47,12 @@ float3 LinearToSrgb(float3 c) {
 
 [shader("fragment")]
 float4 fragMain(VSOutput i) : SV_TARGET {
-    const float3 hdr = postColor[NonUniformResourceIndex(pc.frameSlot)]
-        .Sample(postSampler, i.uv).rgb;
-    return float4(LinearToSrgb(ACESFilm(hdr)), 1.0);
+    const uint slot = NonUniformResourceIndex(pc.frameSlot);
+    const float3 hdr = postColor[slot].Sample(postSampler, i.uv).rgb;
+    // composite 折在这里:两级 bloom 各取一次线性采样,相加后按强度叠回 HDR。
+    const float3 bloom = 0.5 * (
+        bloomHalf[slot].Sample(postSampler, i.uv).rgb +
+        bloomQuarter[slot].Sample(postSampler, i.uv).rgb);
+    const float3 lit = hdr + bloom * k_BloomIntensity;
+    return float4(LinearToSrgb(ACESFilm(lit * pc.exposure)), 1.0);
 }
