@@ -24,11 +24,15 @@ namespace Fish {
 		std::string_view            vertexEntry() const { return m_vertexEntry; }
 		std::string_view            fragmentEntry() const { return m_fragmentEntry; }
 		const ReflectedVertexInput& vertexInput() const { return m_vertexInput; }
+		bool                        isCompute() const { return m_isCompute; }
+		std::string_view            computeEntry() const { return m_computeEntry; }
 
 	private:
 		std::string            m_name;
 		vk::raii::ShaderModule m_module = nullptr;
 		ReflectedVertexInput   m_vertexInput;
+		bool                   m_isCompute = false;
+		std::string            m_computeEntry;
 
 		// 存成 string 而不是 string_view:PipelineDesc 里那两个字段是
 		// string_view,指向的必须是长命的内存。

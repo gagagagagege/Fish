@@ -161,3 +161,80 @@ cmake --build build --config Release
 powershell.exe -ExecutionPolicy Bypass -File tools/close_window.ps1
 # 数字在 out/diagnostics/<runId>/frames.csv 和 summary.json
 ```
+
+---
+
+# GPU-driven 后（2026-12-17，LayerArena，同场景同硬件）
+
+> 同 12-15 的场景/相机/分辨率/Release 构建/驱动。
+> Block 3 取 3 次 25 秒 Release 运行的**中位数**：
+> `out/diagnostics/20261217-055636-789b`、`20261217-055712-c55b`、`20261217-081228-d557`。
+> 三次的 `gpuTotal` p50 在 4.21–4.55 ms、`record` 在 2.16–2.53 ms 之间波动。
+> Block 2 为单次 25 秒 Release 运行:`20261217-032859-08e2`。
+
+## 结果对比（p50）
+
+| 指标 | 12-15 baseline（CPU 逐实例） | Block 2（按 mesh 实例化） | Block 3（GPU 剔除） |
+|---|---|---|---|
+| 帧时 `wallInterval` | 5.333 ms | 5.123 ms | **4.262 ms** |
+| CPU 录制 `record` | 3.855 ms | 2.271 ms | **2.360 ms** |
+| CPU 等待 `waitFence` | 0.131 ms | — | **1.155 ms** |
+| CPU 提交 `submit` | 0.040 ms | — | — |
+| present | 0.200 ms | — | — |
+| GPU `gpuTotal` | 5.291 ms | 5.108 ms | **4.223 ms** |
+| CPU 忙碌占比 | 73.5% | 44.7% | 57.3% |
+| `mainDraws` | —（逐实例） | 53 | 53 |
+| 主 pass `drawnMain` | 10,016 | 53 | **53** |
+| 主 pass 实例数 | 10,016 | 10,016 | 提交上限 10,016；默认相机实测可见 **3,516**，剔除 **6,500** |
+| 阴影 pass `drawnShadow` | 23,002 | 23,002 | 23,002 |
+| `indexedDraws` | 33,018 | 23,055 | 23,055 |
+| `descriptorSetBinds` | 33,024 | 23,009 | 23,010 |
+| `pipelineBinds` / `pipelineSwitches` | 6 / 1 | 6 / 1 | 8 / 1 |
+| `pushConstantCalls` | 31 | 31 | 31 |
+| `barriers` | 25 | 25 | 29 |
+| GPU 计算调用 `cs_invocations` | 0 | 0 | 10,112（cull 10,048 + finalize 64） |
+| 顶点输入（每帧） | 114,957,330 | 114,957,330 | 92,260,938 |
+| 三角形输入（每帧） | 38,319,110 | 38,319,110 | 30,753,646 |
+| VS / FS 调用（每帧） | 40,384,479 / 5,811,504 | 40,424,066 / 5,053,052 | 32,423,899 / 5,053,052 |
+| hitch | 0 | 1 | 0 |
+| 验证层消息 | 0 | 0 | 0 |
+
+## 剔除正确性（Debug 回读 + 截图）
+
+- 默认相机截图与 Block 2 的 `screenshot_frame90.bmp` **逐字节一致**。
+- `FS_CULL_READBACK_FRAME` 回读 `commands/meshCounts/visibleIds`，与 CPU 用同一组 6 平面的 AABB 参考逐 mesh 比对，全部 `mismatches=0, invalidIds=0, duplicates=0`：
+  - 默认 `(40,26,44, yaw0, pitch-28)`：3,516 / 10,016 可见；
+  - `(-220,30,-220, yaw135, pitch-15)`：9,952 可见；
+  - `(40,26,44, yaw180, pitch15)`：1,129 可见；
+  - `(40,4,44, yaw0, pitch-10)`：3,541 可见；
+  - 仰望 `(0,100,0, yaw0, pitch80)`：0 可见，验证层仍为 0。
+
+## 边界验证（Debug,验证层开）
+
+运行 `out/diagnostics/20261217-081148-8e7d`：
+- 窗口 1600×900 → 1280×720 → 1600×900（GLFW 事件 1264×681 / 1584×861）各触发 swapchain 重建，验证层 0；
+- 最小化 → 还原，`window.minimized` / `window.restored` 命中，验证层 0；
+- `WM_CLOSE` 正常退出，exit=0，诊断 `currentBytes=0 / pendingDestroyBytes=0`，验证层 0。
+
+## 说明
+
+- 2026-12-19 起 `frames.csv` 的 `cull_visible` / `cull_culled` 和 `main_instances` 都是 GPU 异步回读值（滞后 2 帧，前两帧记 0 = 没测）；`input_items` 是提交上限 10,016。每 mesh 可见数写在 `<runId>/cull_meshes.txt`。`FS_CULL_READBACK_FRAME` 单帧同步校验保留。
+- 阴影 pass 仍是 CPU 剔除 + 逐实例 set 0 UBO（23,002 次 draw），是剩余 GPU/CPU 开销的大头。
+
+# 异步回读接入后复测（2026-12-19，Release，同场景同硬件）
+
+> 每帧异步回读剔除结果（相对 Block 3 每帧 +2 barrier、+2 copy、1,272B；`barriers` 29 → 31）接入后的 3 次 25 秒 Release 运行：
+> `out/diagnostics/20261219-023757-aabf`、`20261219-023823-3742`、`20261219-023848-5f07`。
+
+| 指标（p50） | Block 3 三次中位数 | 12-19 三次中位数 | 12-19 三次范围 |
+|---|---|---|---|
+| 帧时 `wallInterval` | 4.262 ms | 4.602 ms | 4.592–4.604 |
+| CPU 录制 `record` | 2.360 ms | 2.172 ms | 2.158–2.195 |
+| GPU `gpuTotal` | 4.223 ms | 4.566 ms | 4.551–4.566 |
+| CPU 忙碌占比 | 57.3% | 48.0% | 47.7–48.6% |
+| `barriers`（每帧） | 29 | 31 | 31 |
+| hitches / 验证层消息 | 0 / 0 | 0 / 0 | 0 / 0 |
+
+- 12-19 三次的数值与 Block 3 第三次运行 `20261217-081228-d557`（wall 4.593 / record 2.158 / gpu 4.552 / busy 47.7%）几乎一致；Block 3 三次自身就跨了约 4.26↔4.59 ms 两档，因此回读增加的 2 条 barrier + 2 条 copy 在同日波动内看不出来，不构成可测退化。
+- 稳态每行：`main_instances=3516`、`cull_visible=3516`、`cull_culled=6500`、`main_draws=53`、`input_items=10016`；前两帧三列为 0。
+- Debug 5 视角回读 + `cull_meshes.txt` 与 12-17 同步校验数字全部一致（3,516 / 9,952 / 1,129 / 3,541 / 0），`command_instance_sum == visible`、`command_count_mismatches=0`，验证层 0；默认相机 `screenshot_frame90.bmp` 与 12-17 截图 MD5 一致。

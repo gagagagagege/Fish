@@ -1,0 +1,19 @@
+接入诊断层后拿到的数据
+1.
+数据:  GPU 判为可见的实例总数 visible，以及被剔除的实例总数 culled
+
+怎么拿到:  GPU 写的 meshCounts 在 device-local,所以新建了一块host-visible内存(回读缓冲,后面的数据也会用,用到扩容),在GPU写完成后(用barrier保证)加一条 vkCmdCopyBuffer 拷进本帧槽的 host 可见内存。
+
+2.
+数据:  meshcounts[n]每个 mesh 判为可见的实例数,commands[]间接绘制命令的条数
+
+怎么拿到:  扩容回读缓冲,还是1的逻辑
+
+- 异常信号：
+- command_count_mismatches > 0 → finalize 写的计数和 cull 不一致，或拷贝偏移/可见性有问题
+- 某个 mesh 恒为 0 或等于总实例数 → 可能剔除逻辑/包围盒数据有误
+
+3.
+数据:  input_items 注册的静态实例总数,
+           main_instances 主 pass 静态实例实际绘制的实例数
+           cull_visible,cull_culled GPU 视锥剔除后可见的实例数,被视锥剔除的实例数

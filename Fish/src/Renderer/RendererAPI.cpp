@@ -1,12 +1,57 @@
 #include "RendererAPI.h"
 
 #include "glm/gtc/matrix_transform.hpp"
+#include "glm/gtc/matrix_inverse.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 
 namespace Fish {
 	RendererAPI::API RendererAPI::s_API = RendererAPI::API::Vulkan;
+
+	void RendererAPI::RegisterStaticInstance(const Instance& instance)
+	{
+		if (m_InstanceRegistry.built())
+			throw std::runtime_error("RendererAPI: 静态实例表已构建,不再接受 SubmitStatic");
+
+		glm::vec3 localMin{};
+		glm::vec3 localMax{};
+		const bool hasBounds = GetMeshBounds(instance.meshId, localMin, localMax);
+
+		glm::vec4 boundsMin;
+		glm::vec4 boundsMax;
+		if (hasBounds) {
+			const glm::vec3 localCenter = (localMin + localMax) * 0.5f;
+			const glm::vec3 localExtent = (localMax - localMin) * 0.5f;
+			const glm::vec3 worldCenter =
+				glm::vec3(instance.transform * glm::vec4(localCenter, 1.0f));
+
+			const glm::mat3 m = glm::mat3(instance.transform);
+			glm::mat3 absM{};
+			for (int column = 0; column < 3; ++column)
+				for (int row = 0; row < 3; ++row)
+					absM[column][row] = std::abs(m[column][row]);
+			const glm::vec3 worldExtent = absM * localExtent;
+
+			boundsMin = glm::vec4(worldCenter - worldExtent, 0.0f);
+			boundsMax = glm::vec4(worldCenter + worldExtent, 0.0f);
+		}
+		else {
+			// 查不到局部包围盒:保守处理,让剔除放行。
+			boundsMin = glm::vec4(-1e30f, -1e30f, -1e30f, 0.0f);
+			boundsMax = glm::vec4(1e30f, 1e30f, 1e30f, 0.0f);
+		}
+
+		const glm::mat4 normalMatrix =
+			glm::mat4(glm::inverseTranspose(glm::mat3(instance.transform)));
+		m_InstanceRegistry.Register(instance, boundsMin, boundsMax, normalMatrix);
+	}
+
+	void RendererAPI::BuildInstanceTable()
+	{
+		m_InstanceRegistry.Build(GetMeshCount());
+	}
 
 	std::array<ShadowCascadeCamera, 3> RendererAPI::FitShadowCascades(
 		const Camera& mainCamera, const glm::vec3& lightDirection, const glm::vec4& splits) const
@@ -63,7 +108,6 @@ namespace Fish {
 	}
 
 	void RendererAPI::CullPointShadowCasters(
-		const std::vector<Instance>& items,
 		const std::vector<PointLight>& pointLights,
 		std::array<std::vector<uint32_t>, k_MaxPointLights>& outLists) const
 	{
@@ -72,34 +116,20 @@ namespace Fish {
 
 		const uint32_t lightCount = static_cast<uint32_t>(
 			std::min(pointLights.size(), static_cast<size_t>(k_MaxPointLights)));
-		if (lightCount == 0)
+		if (lightCount == 0 || !m_InstanceRegistry.built())
 			return;
+
+		const std::vector<Instance>& items = m_InstanceRegistry.instances();
+		const std::vector<glm::vec4>& boundsMin = m_InstanceRegistry.boundsMin();
+		const std::vector<glm::vec4>& boundsMax = m_InstanceRegistry.boundsMax();
 
 		for (uint32_t index = 0; index < static_cast<uint32_t>(items.size()); ++index) {
 			const Instance& instance = items[index];
 			if (!instance.castsShadow)
 				continue;
 
-			glm::vec3 localMin{};
-			glm::vec3 localMax{};
-			if (!GetMeshBounds(instance.meshId, localMin, localMax)) {
-				for (uint32_t l = 0; l < lightCount; ++l)
-					outLists[l].push_back(index);
-				continue;
-			}
-
-			const glm::vec3 localCenter = (localMin + localMax) * 0.5f;
-			const glm::vec3 localExtent = (localMax - localMin) * 0.5f;
-			const glm::vec3 worldCenter = glm::vec3(instance.transform * glm::vec4(localCenter, 1.0f));
-
-			const glm::mat3 m = glm::mat3(instance.transform);
-			glm::mat3 absM{};
-			for (int column = 0; column < 3; ++column)
-				for (int row = 0; row < 3; ++row)
-					absM[column][row] = std::abs(m[column][row]);
-			const glm::vec3 worldExtent = absM * localExtent;
-			const glm::vec3 boxMin = worldCenter - worldExtent;
-			const glm::vec3 boxMax = worldCenter + worldExtent;
+			const glm::vec3 boxMin = glm::vec3(boundsMin[index]);
+			const glm::vec3 boxMax = glm::vec3(boundsMax[index]);
 
 			for (uint32_t l = 0; l < lightCount; ++l) {
 				const PointLight& light = pointLights[l];
@@ -113,39 +143,28 @@ namespace Fish {
 	}
 
 	void RendererAPI::CullShadowCasters(
-		const std::vector<Instance>& items,
 		const std::array<ShadowCascadeCamera, 3>& cascades,
 		std::array<std::vector<uint32_t>, 3>& outLists) const
 	{
 		for (std::vector<uint32_t>& list : outLists)
 			list.clear();
 
+		if (!m_InstanceRegistry.built())
+			return;
+
+		const std::vector<Instance>& items = m_InstanceRegistry.instances();
+		const std::vector<glm::vec4>& boundsMin = m_InstanceRegistry.boundsMin();
+		const std::vector<glm::vec4>& boundsMax = m_InstanceRegistry.boundsMax();
+
 		for (uint32_t index = 0; index < static_cast<uint32_t>(items.size()); ++index) {
 			const Instance& instance = items[index];
 			if (!instance.castsShadow)
 				continue;
 
-			glm::vec3 localMin{};
-			glm::vec3 localMax{};
-			if (!GetMeshBounds(instance.meshId, localMin, localMax)) {
-				// 查询不到边界时保守处理:三档都保留。
-				for (std::vector<uint32_t>& list : outLists)
-					list.push_back(index);
-				continue;
-			}
-
-			const glm::vec3 localCenter = (localMin + localMax) * 0.5f;
-			const glm::vec3 localExtent = (localMax - localMin) * 0.5f;
-
-			const glm::vec3 worldCenter = glm::vec3(instance.transform * glm::vec4(localCenter, 1.0f));
-
-			// |M| * extent:和旋转无关的世界 AABB 半长。
-			const glm::mat3 m = glm::mat3(instance.transform);
-			glm::mat3 absM{};
-			for (int column = 0; column < 3; ++column)
-				for (int row = 0; row < 3; ++row)
-					absM[column][row] = std::abs(m[column][row]);
-			const glm::vec3 worldExtent = absM * localExtent;
+			const glm::vec3 boxMin = glm::vec3(boundsMin[index]);
+			const glm::vec3 boxMax = glm::vec3(boundsMax[index]);
+			const glm::vec3 worldCenter = (boxMin + boxMax) * 0.5f;
+			const glm::vec3 worldExtent = (boxMax - boxMin) * 0.5f;
 
 			for (size_t cascade = 0; cascade < cascades.size(); ++cascade) {
 				bool intersects = true;

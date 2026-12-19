@@ -2,6 +2,7 @@
 #include"glm/glm.hpp"
 #include "VertexArray.h"
 #include "Instance.h"
+#include "InstanceRegistry.h"
 #include "DrawBatch.h"
 #include "Light.h"
 #include "Camera.h"
@@ -77,14 +78,35 @@ namespace Fish {
 			return false;
 		}
 
+		// mesh 表里的 mesh 数量。注册表构建分桶时按它分配 meshBase/meshTotal。
+		virtual uint32_t GetMeshCount() const { return 0; }
+
+		// 静态实例注册:查 GetMeshBounds 算世界 AABB(失败用保守包围盒)和法线矩阵,
+		// 存进注册表。构建表之后再调会抛 std::runtime_error。
+		void RegisterStaticInstance(const Instance& instance);
+
+		// 按 meshId 稳定分桶,生成构建表(meshBase/meshTotal/并行数组)。幂等。
+		void BuildInstanceTable();
+
+		// 构建表里的实例数组(分桶后的渲染顺序),画帧前必须先 BuildInstanceTable。
+		const std::vector<Instance>& InstanceTable() const { return m_InstanceRegistry.instances(); }
+
+		// 构建表其余字段(normalMatrices / meshBase / meshTotal / built)的只读访问。
+		const InstanceRegistry& Registry() const { return m_InstanceRegistry; }
+
+		size_t GetStaticInstanceCount() const { return m_InstanceRegistry.size(); }
+
+		// 在销毁后端设备之前清空注册表/构建表(实例里持有 Ref<Shader>)。
+		void ClearStaticInstances() { m_InstanceRegistry.Clear(); }
+
 		// 分界是 near/split0/split1/far 四个值。分辨率在这条路线里写死 2048/1024/512。
 		// 放在基类是因为它只依赖 Camera 和数学,和后端无关。
 		std::array<ShadowCascadeCamera, 3> FitShadowCascades(
 			const Camera& mainCamera, const glm::vec3& lightDirection, const glm::vec4& splits) const;
 
 		// 每个投影实例的 AABB 对三档光锥，输出三份实例下标列表。
+		// 下标指向构建表(InstanceTable())。
 		void CullShadowCasters(
-			const std::vector<Instance>& items,
 			const std::array<ShadowCascadeCamera, 3>& cascades,
 			std::array<std::vector<uint32_t>, 3>& outLists) const;
 
@@ -92,9 +114,8 @@ namespace Fish {
 		void FitPointLightFaces(const PointLight& light,
 			std::array<glm::mat4, k_PointShadowFaceCount>& outFaces) const;
 
-		// 每盏点光按球-AABB 剔除投影实例。
+		// 每盏点光按球-AABB 剔除投影实例。下标指向构建表。
 		void CullPointShadowCasters(
-			const std::vector<Instance>& items,
 			const std::vector<PointLight>& pointLights,
 			std::array<std::vector<uint32_t>, k_MaxPointLights>& outLists) const;
 
@@ -154,6 +175,8 @@ namespace Fish {
 		static const API GetAPI() { return s_API; }
 	private:
 		static API s_API;
+
+		InstanceRegistry m_InstanceRegistry;
 	};
 }
 

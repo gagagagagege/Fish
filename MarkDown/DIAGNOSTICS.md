@@ -28,10 +28,11 @@
   events.json        状态转换事件
   captures.json      RenderDoc 抓帧记录(帧号 + .rdc 路径)
   tests.jsonl        每个测试结果一行(JSONL)
+  cull_meshes.txt    GPU-driven 每 mesh 可见数(异步回读,分布变化时重写;含 source_frame/visible/culled/mismatches)
   artifacts/         截图、diff 图、.rdc 抓帧
 ```
 
-`frames.csv` 的时间单位都是 ns;0 表示这项没测(不是测出来是 0)。
+`frames.csv` 的时间单位都是 ns;0 表示这项没测(不是测出来是 0)。GPU-driven 之后多了 `cull_visible`/`cull_culled`（GPU 异步回读,滞后 2 帧;`main_instances` 是 GPU 实际可见数,`input_items` 是提交上限）。
 
 ## 怎么用
 
@@ -81,6 +82,8 @@ head -5 "$d/frames.csv"    # 每帧原始样本
 | `FS_DIAG_CAPTURE_FRAME=<n>` | 第 n 帧(从 1 开始)请求 RenderDoc 抓帧。没注入进程时记一条 `capture.unavailable` 事件 |
 | `FS_DIAG_SCREENSHOT_FRAME=<n>` | 第 n 帧截一张 BMP 到 `<runId>/artifacts/screenshot_frameNNN.bmp` |
 | `FS_DIAG_SAMPLE_FRAMES=<n>` | 最多保留多少帧原始样本,默认 60000;0 = 不设上限 |
+| `FS_CULL_READBACK_FRAME=<n>` | 第 n 帧做一次同步回读(`waitIdle`),逐 mesh 比对 GPU 与 CPU 参考并把该帧 `main_instances` 改成 GPU 可见数 |
+| `FS_ARENA_POSE="x,y,z,yaw,pitch"` | 覆盖 `LayerArena` 默认相机位姿(诊断视角验收用) |
 
 ### 外部工具
 

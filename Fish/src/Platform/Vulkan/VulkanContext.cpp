@@ -91,7 +91,9 @@ namespace Fish {
         bool     supportsGraphicsAndPresent =
             std::ranges::any_of(queueFamilies,
                 [&physicalDevice, &surface = surface, &qfpIndex](auto const& qfp) {
-                    bool const suitable = (qfp.queueFlags & vk::QueueFlagBits::eGraphics) && physicalDevice.getSurfaceSupportKHR(qfpIndex, *surface);
+                    bool const suitable = (qfp.queueFlags & vk::QueueFlagBits::eGraphics) &&
+                                          (qfp.queueFlags & vk::QueueFlagBits::eCompute) &&
+                                          physicalDevice.getSurfaceSupportKHR(qfpIndex, *surface);
                     qfpIndex++;
                     return suitable;
                 });
@@ -114,7 +116,11 @@ namespace Fish {
             vk::PhysicalDeviceDescriptorIndexingFeatures>();
         const vk::PhysicalDeviceDescriptorIndexingFeatures& indexing =
             features.template get<vk::PhysicalDeviceDescriptorIndexingFeatures>();
-        bool supportsRequiredFeatures = features.template get<vk::PhysicalDeviceFeatures2>().features.samplerAnisotropy &&
+        const vk::PhysicalDeviceFeatures& coreFeatures = features.template get<vk::PhysicalDeviceFeatures2>().features;
+        bool supportsRequiredFeatures = coreFeatures.samplerAnisotropy &&
+            // GPU-driven:一次提交多条间接命令,且 firstInstance 可以非零
+            coreFeatures.multiDrawIndirect &&
+            coreFeatures.drawIndirectFirstInstance &&
             // post 的全屏三角形用 SV_VertexID,Slang 生成的 SPIR-V 会声明 DrawParameters
             features.template get<vk::PhysicalDeviceVulkan11Features>().shaderDrawParameters &&
             features.template get<vk::PhysicalDeviceVulkan13Features>().dynamicRendering &&
@@ -146,6 +152,7 @@ namespace Fish {
         for (uint32_t qfpIndex = 0; qfpIndex < queueFamilyProperties.size(); qfpIndex++)
         {
             if ((queueFamilyProperties[qfpIndex].queueFlags & vk::QueueFlagBits::eGraphics) &&
+                (queueFamilyProperties[qfpIndex].queueFlags & vk::QueueFlagBits::eCompute) &&
                 physicalDevice.getSurfaceSupportKHR(qfpIndex, *surface))
             {
                 // found a queue family that supports both graphics and present
@@ -167,7 +174,9 @@ namespace Fish {
             vk::PhysicalDeviceVulkan13Features,
             vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT, vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT,
             vk::PhysicalDeviceDescriptorIndexingFeatures> featureChain = {
-            {.features = {.samplerAnisotropy = true,
+            {.features = {.multiDrawIndirect = true,
+                          .drawIndirectFirstInstance = true,
+                          .samplerAnisotropy = true,
                           .pipelineStatisticsQuery = pipelineStatisticsSupported}}, // vk::PhysicalDeviceFeatures2
             {.shaderDrawParameters = true},                              // vk::PhysicalDeviceVulkan11Features
             {.synchronization2 = true, .dynamicRendering = true},        // vk::PhysicalDeviceVulkan13Features

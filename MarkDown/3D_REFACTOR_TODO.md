@@ -255,6 +255,18 @@
 - mip 画面 A/B 没做:远处混叠在开 mip 前后的对比没有截图,也没有真人目视记录。
 - 材质贴图没接进导入/mesh:目前只有地面手动换 `Checkerboard`,`cube` 仍绑 `White.png`,`MeshImporter` 不读材质。
 
+## GPU-driven（2026-12-16 ~ 12-17）
+
+> 设计、Buffer 划分、实际偏差与实测数字在 `MarkDown/GPU_DRIVEN_DESIGN.md`；baseline 在 `baseline/BASELINE.md`。
+
+| Block | 内容 | 状态 |
+|---|---|---|
+| 0 | 基础设施：SSBO 描述符、compute 管线、`multiDrawIndirect` + `drawIndirectFirstInstance`、buffer 屏障、compute 冒烟测试 | ✅ 完成 |
+| 1 | CPU 注册表 `InstanceRegistry`：静态实例注册一次、按 meshId 稳定分桶、世界 AABB/法线矩阵预计算 | ✅ 完成 |
+| 2 | 按 mesh 实例化：静态 `instanceData` SSBO、53 条间接命令、`lit.slang` VS/FS 从 SSBO 读 | ✅ 完成 |
+| 3 | GPU 视锥剔除：cull/finalize compute、`visibleIds`/`meshCounts`/`commands` 双缓冲、warp 聚合原子加、set 3 8 binding | ✅ 完成 |
+| 4 | 收尾：清注释、边界验证（resize/最小化还原/WM_CLOSE）、Release baseline、文档、诊断异步回读（2026-12-19） | ✅ 完成 |
+
 ## 旧层号对照
 
 | 原层 | 现在 |

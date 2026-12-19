@@ -46,6 +46,9 @@ namespace Fish {
 		vk::ShaderModule fragmentModule = nullptr;
 		std::string_view vertexEntry    = "vertMain";
 		std::string_view fragmentEntry  = "fragMain";
+		// computeModule 非空时走计算管线,上面两个模块和下面的图形字段都不看。
+		vk::ShaderModule computeModule  = nullptr;
+		std::string_view computeEntry   = "compMain";
 
 		uint32_t vertexStride = 0;
 
@@ -83,6 +86,8 @@ namespace Fish {
 		// 返回的是 map 里那条管线的引用,map 扩容会让它悬空,所以只在本帧用完就丢。
 		vk::raii::Pipeline& GetOrCreate(const PipelineDesc& desc,
 			const ReflectedVertexInput& reflectedVertexInput);
+		vk::raii::Pipeline& GetOrCreateCompute(vk::ShaderModule computeModule,
+			std::string_view computeEntry);
 
 		vk::raii::PipelineLayout& layout() { return m_layout; }
 

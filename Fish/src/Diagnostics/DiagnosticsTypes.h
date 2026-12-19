@@ -103,6 +103,10 @@ namespace Fish::Diagnostics {
 		uint64_t inputItems = 0;
 		uint64_t drawnShadow = 0;
 		uint64_t drawnMain = 0;
+		uint64_t mainDraws = 0;      // 主 pass 静态实例的间接绘制命令数
+		uint64_t mainInstances = 0;  // 主 pass 静态实例实际绘制的实例数(GPU 回读,滞后 k_MaxFramesInFlight 帧;前两帧为 0=未回读到)
+		uint64_t cullVisible = 0;    // GPU 视锥剔除后可见实例数(同上,异步回读)
+		uint64_t cullCulled = 0;     // GPU 视锥剔除的实例数(同上)
 		uint64_t indexedDraws = 0;
 		uint64_t nonIndexedDraws = 0;
 		uint64_t skippedNoShadow = 0;

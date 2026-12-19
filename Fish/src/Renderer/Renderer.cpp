@@ -44,6 +44,11 @@ namespace Fish {
 
 	void Renderer::Shutdown()
 	{
+		// 实例表里的 Instance 持有 Ref<Shader>;必须在销毁后端设备之前清掉,
+		// 否则 shader 模块会在 vkDestroyDevice 之后才析构。
+		if (s_RendererAPI)
+			s_RendererAPI->ClearStaticInstances();
+		s_DrawQueue.clear();
 		s_ShaderCache.clear();
 
 		// 置空是为了让 Init 里那句 != nullptr 判断保持能重进的形状,单进程只会走一次。
@@ -106,6 +111,18 @@ namespace Fish {
 		s_DrawQueue.push_back(instance);
 	}
 
+	void Renderer::SubmitStatic(const Instance& instance)
+	{
+		FS_CORE_ASSERT(s_RendererAPI, "SubmitStatic 需要已初始化的 RendererAPI");
+		if (s_RendererAPI)
+			s_RendererAPI->RegisterStaticInstance(instance);
+	}
+
+	size_t Renderer::GetStaticInstanceCount()
+	{
+		return s_RendererAPI ? s_RendererAPI->GetStaticInstanceCount() : 0;
+	}
+
 	void Renderer::BatchingSubmit(DrawBatch batch)
 	{
 		s_RendererAPI->SubmitBatch(batch);
@@ -119,6 +136,15 @@ namespace Fish {
 	void Renderer::DrawFrame()
 	{
 		FS_PROFILE_SCOPE("Renderer::DrawFrame");
+
+		FS_CORE_ASSERT(s_RendererAPI, "RendererAPI 还没初始化");
+		// 旧的每帧 Submit 入口保留给以后的动态/非持久实例;当前静态实例走 SubmitStatic。
+		FS_CORE_ASSERT(s_DrawQueue.empty(),
+			"当前只支持静态实例:每帧 Submit(DrawQueue)尚未接入,静态实例请用 SubmitStatic");
+		s_DrawQueue.clear();
+		s_RendererAPI->BuildInstanceTable();
+		const std::vector<Instance>& items = s_RendererAPI->InstanceTable();
+
 		// 每帧解析一次。存指针而不是存矩阵,所以相机移动、resize 之后这里取到的
 		// 都是当前值;拷完这份后端就不再碰 Camera 对象。
 		std::vector<glm::mat4> cameraVPs;
@@ -139,7 +165,7 @@ namespace Fish {
 			const Camera& mainCamera = *s_SceneData->Cameras[mainCameraId];
 			shadowCascades = s_RendererAPI->FitShadowCascades(
 				mainCamera, s_SceneData->CurrentLight.direction, s_SceneData->ShadowSplits);
-			s_RendererAPI->CullShadowCasters(s_DrawQueue, shadowCascades, shadowLists);
+			s_RendererAPI->CullShadowCasters(shadowCascades, shadowLists);
 		}
 
 		PointShadowFrameData pointShadow;
@@ -149,13 +175,12 @@ namespace Fish {
 			s_RendererAPI->FitPointLightFaces(s_SceneData->PointLights[i],
 				pointShadow.faceVPs[i]);
 		}
-		s_RendererAPI->CullPointShadowCasters(s_DrawQueue, s_SceneData->PointLights,
+		s_RendererAPI->CullPointShadowCasters(s_SceneData->PointLights,
 			pointShadow.casterLists);
 
-		s_RendererAPI->DrawFrame(s_DrawQueue, s_SceneData->CurrentLight,
+		s_RendererAPI->DrawFrame(items, s_SceneData->CurrentLight,
 			cameraVPs, cameraPositions, s_SceneData->PassCameras, shadowCascades, shadowLists,
 			std::exp2(s_SceneData->ExposureEV), s_SceneData->PointLights, pointShadow);
-		s_DrawQueue.clear();
 	}
 
 	void Renderer::BeginDiagnosticsSession(const std::string& sceneName)

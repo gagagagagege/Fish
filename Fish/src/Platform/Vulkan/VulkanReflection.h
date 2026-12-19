@@ -4,6 +4,7 @@
 #include <vulkan/vulkan_raii.hpp>
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace Fish {
@@ -54,6 +55,9 @@ namespace Fish {
 	// 遍历所有入口点后合并。跨入口点合并是必须的:模块级那份只反映第一个
 	// 入口点,而 .spv 里顶点入口在前,只取模块级会漏掉片元用的那张贴图。
 	ReflectedDescriptorBindings ReflectDescriptorBindings(const std::vector<uint32_t>& spirv);
+
+	// 模块里有没有 compute 入口。有就写进 outEntry 并返回 true。
+	bool ReflectComputeEntry(const std::vector<uint32_t>& spirv, std::string& outEntry);
 
 	struct VulkanVertexInput
 	{

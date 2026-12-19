@@ -43,7 +43,6 @@ private:
 private:
 	Fish::Ref<Fish::Shader> m_LitShader;
 	std::vector<Fish::Ref<Fish::Texture2D>> m_Textures;
-	std::vector<Fish::Instance> m_Instances;
 	Fish::MeshId m_Ground = Fish::k_InvalidMeshId;
 
 	Material m_White;     // 墙体和棋子共用白色贴图,棋子靠 color 分红黑

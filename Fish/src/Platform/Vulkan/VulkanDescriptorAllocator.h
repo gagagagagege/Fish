@@ -16,6 +16,17 @@ namespace Fish {
 	// set 的划分见 texture.slang 的注释。
 	inline constexpr uint32_t k_ObjectUboSet     = 0;
 	inline constexpr uint32_t k_ObjectUboBinding = 0;
+	// GPU-driven 数据,set 3。每帧槽各一份描述符集:静态绑定指向共享 buffer,
+	// 每帧绑定指向该槽自己的 buffer。
+	inline constexpr uint32_t k_GpuDrivenSet        = 3;
+	inline constexpr uint32_t k_InstanceDataBinding = 0;   // StructuredBuffer<InstanceData>
+	inline constexpr uint32_t k_BoundsBinding       = 1;   // StructuredBuffer<InstanceBounds>
+	inline constexpr uint32_t k_InstanceMeshBinding = 2;   // StructuredBuffer<uint>
+	inline constexpr uint32_t k_MeshCullInfoBinding = 3;   // StructuredBuffer<MeshCullInfo>
+	inline constexpr uint32_t k_MeshCountsBinding   = 4;   // RWStructuredBuffer<uint>(每帧)
+	inline constexpr uint32_t k_VisibleIdsBinding   = 5;   // RW/StructuredBuffer<uint>(每帧)
+	inline constexpr uint32_t k_CommandsBinding     = 6;   // RWStructuredBuffer<DrawIndexedIndirectCommand>(每帧)
+	inline constexpr uint32_t k_FrameCullUboBinding = 7;   // ConstantBuffer<GpuFrameCullUbo>(每帧)
 	// 主相机 + 光/级联,每帧一个 set,两个 UBO 都是 dynamic。
 	inline constexpr uint32_t k_ShadowUboSet            = 2;
 	inline constexpr uint32_t k_MainCameraUboBinding    = 0;   // MainCameraUbo
@@ -72,6 +83,8 @@ namespace Fish {
 		uint32_t samplerTableSize();
 
 		void writeUniformBuffer(vk::raii::DescriptorSet& set, uint32_t binding,
+			const vk::DescriptorBufferInfo& info) const;
+		void writeStorageBuffer(vk::raii::DescriptorSet& set, uint32_t binding,
 			const vk::DescriptorBufferInfo& info) const;
 		void writeSampledImages(vk::raii::DescriptorSet& set, uint32_t binding,
 			uint32_t firstElement, const std::vector<vk::DescriptorImageInfo>& infos) const;

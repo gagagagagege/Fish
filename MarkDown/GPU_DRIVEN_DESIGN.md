@@ -249,3 +249,73 @@ struct MeshCullInfo
 1. 场景已收敛到 `LayerArena`（10,014 实例 / 52 mesh）。
 2. 从 Block 0 开始；每块结束记录改动和验收。
 3. 每做完一块，更新本文件的“已完成/实际偏差”。
+
+---
+
+## 十、已完成 / 实际偏差
+
+### Block 0（已完成）
+
+- compute 管线、SSBO 描述符、`multiDrawIndirect` + `drawIndirectFirstInstance`、只对 UBO 生效的 `AsDynamic`、buffer barrier、最小 compute 冒烟测试（`FS_COMPUTE_SMOKE_TEST`）。
+
+### Block 1（已完成）
+
+- `InstanceRegistry`：`SubmitStatic` 注册一次，`BuildInstanceTable()` 按 meshId 稳定分桶，`meshBase` 前缀和，注册时算世界 AABB 和法线矩阵。
+- 阴影剔除改用构建表；`LayerArena` 构造期注册，`OnUpdate` 不再 Submit。
+
+### Block 2（已完成，2026-12-17）
+
+- 实际规模：**53 个 mesh / 10,016 个实例**（12.15 加了点光球 `sphere`，设计文档里的 52 / 10,014 是旧值）。
+- `InstanceData` 复用 `ObjectUbo` 布局，**192B**（不是设计文档写的 176B；12.15 加了 4B 对齐的 `emissive`）。shader 侧用显式 `pad0/pad1/pad2` 钉住填充。
+- set 3 binding 0 = `StructuredBuffer<InstanceData>`；`VulkanRendererAPI::EnsureStaticGpuData()` 在首帧懒上传实例 SSBO（1,923,072B）和 53 条命令（53×20B，device-local，`INDIRECT_BUFFER | STORAGE_BUFFER`），只传一次。
+- 主 pass：所有实例共用 `lit` shader 一次绑定，`bindDescriptorSets(set3)` 一次，`drawIndexedIndirect(commands, 0, 53, 20)` 一次；逐实例 set 0 `PushObjectUbo` 已删，`EnsureUboCapacity` 不再计主 pass 的实例数。
+- `lit.slang` VS 用 `SV_InstanceID + SV_StartInstanceLocation` 得实例表下标，经 `VSOutput.instanceId` 传给片元；VS/FS 的逐实例数据全从 SSBO 读。
+- 诊断新增 `mainDraws` / `mainInstances`（`drawnMain` 保持“主 pass draw 调用总数(静态间接 + batch)”）。
+
+验收（2026-12-17）：
+
+- Debug：验证层 0 error；截图与 Block 1 一致（同场景同相机）；`mainDraws=53`、`mainInstances=10016`、`drawnMain=53`、`indexedDraws=23055`（阴影 23002 + 主 pass 53）、`drawnShadow=23002`；VS 调用约 1.15 亿/帧不变。
+- Release 25 秒（同硬件同场景）：`record` p50 **2.27 ms**（原 3.855 ms），CPU 忙碌 **44.7%**（原 73.5%），`gpuTotal` p50 **5.11 ms**（原 5.291 ms），hitch 1，验证层 0。
+
+### Block 3（已完成，2026-12-17）
+
+- 主 pass 视锥剔除:两个 compute shader(`cull.slang` / `finalize.slang`),`lit.slang` VS 改为 `id = visibleIds[slot]`。
+- set 3 扩展为 8 个 binding(按帧槽两份描述符集):
+  - 静态(`instanceData` / `bounds` 32B AoS / `instanceMesh` / `meshCullInfo` 16B)一次上传;
+  - 每帧每槽:`meshCounts` 212B(`STORAGE|TRANSFER_DST|TRANSFER_SRC`)、`visibleIds` 40,064B、`commands` 1,060B(`STORAGE|INDIRECT|TRANSFER_SRC`)、`frameUbo` 112B(6 个视锥平面 + `instanceCount` + `meshCount`,host-visible UBO,AsDynamic 下为 dynamic UBO,binding 时传偏移 0)。
+- 视锥平面:CPU 每帧从主相机 `viewProj` 算 6 个平面(Gribb-Hartmann,按 Vulkan [0,1] 近平面 row2 / 远平面 row3-row2,和 `ShadowCascadeCamera::Fit` 同式),在帧槽 fence 等过之后 memcpy 进本槽 `frameUbo`。
+- 每帧 GPU-driven 段(阴影 pass 后、主 pass 前):
+  1. `vkCmdFillBuffer` 清零 `meshCounts`;屏障 `Transfer/TransferWrite → ComputeShader/ShaderRead|ShaderWrite`
+  2. `cull` dispatch(157 组 × 64 线程):6 平面 AABB 测试;整 warp 同 mesh 时 `WaveActiveAllEqual` + `WaveActiveSum` + lane 0 一次 `InterlockedAdd` + `WavePrefixSum` 写 `visibleIds`,跨 mesh 边界 warp 回退逐线程原子加。SPIR-V 确认 `OpAtomicIAdd` 为 Device scope(1)、Relaxed(0)。
+  3. 屏障 `ComputeShader/ShaderRead|ShaderWrite → ComputeShader/ShaderRead`(`meshCounts`)
+  4. `finalize` dispatch(1 组 × 64 线程,53 个有效):写 53 条 `commands`,屏障 `ComputeShader/ShaderWrite → DrawIndirect/IndirectCommandRead`(`commands`)、`ComputeShader/ShaderWrite → VertexShader/ShaderRead`(`visibleIds`)
+  5. 主 pass 绑本帧槽的 set 3(1 个动态偏移 0),`drawIndexedIndirect(commands, 0, 53, 20)`。
+- 诊断回读:`FS_CULL_READBACK_FRAME=<帧>` 在该帧 present 后 waitIdle,把 `commands/meshCounts/visibleIds` 拷回 host,和 CPU 用同一组平面的 AABB 参考逐 mesh 比对;该帧 `mainInstances` 写 GPU 实际可见数。`FS_ARENA_POSE="x,y,z,yaw,pitch"` 可覆盖相机位姿做多视角验收。
+
+验收(2026-12-17):
+
+- Debug:验证层 0 error;默认相机截图与 Block 2 逐字节一致;`mainDraws=53`、`drawnShadow=23002`、`indexedDraws=23055`、`descriptorSetBinds=23010`、`barriers=29`、`pipelineBinds=8`、`computeShaderInvocations=10,112`。
+- 4 个视角回读全部 `mismatches=0, invalidIds=0, duplicates=0`:
+  - 默认视角:3,516 / 10,016 可见(剔除 6,500);
+  - `(-220,30,-220, yaw135, pitch-15)`:9,952 可见;
+  - `(40,26,44, yaw180, pitch15)`:1,129 可见;
+  - `(40,4,44, yaw0, pitch-10)`:3,541 可见;
+  - 仰望视角 `(0,100,0, yaw0, pitch80)`:0 可见,验证层仍为 0。
+- Release 25 秒(两次,同硬件同场景):`gpuTotal` p50 **4.22 ms**(Block 2 5.11 ms,-17%),`record` p50 **2.36 / 2.53 ms**(Block 2 2.27 ms,+2 次 dispatch + fill + 4 屏障的录制开销),CPU 忙碌 57–61%,hitch 0,验证层 0。
+- 阴影 pass 仍为 CPU 剔除 + 逐实例 set 0 UBO(不在本块范围)。
+
+### Block 4（收尾，2026-12-17；诊断异步回读 2026-12-19 完成）
+
+- 清理阶段性注释/断言文案(`Renderer`/`Renderer.h`/`VulkanRendererAPI.cpp` 里的 “Block 1/2/3 暂不支持…” 与过时 TODO);`Renderer::Submit`/`s_DrawQueue`、`ObjectUbo` 阴影路径、`FS_COMPUTE_SMOKE_TEST`/`FS_CULL_READBACK_FRAME`/`FS_ARENA_POSE` 保留。
+- 边界验证(debug 验证层开):resize 1600×900→1280×720→1600×900、最小化/还原、`WM_CLOSE` exit=0;验证层 0;诊断内存 `currentBytes=0`。运行 `out/diagnostics/20261217-081148-8e7d`。
+- baseline:3 次 25 秒 Release 中位数写入 `baseline/BASELINE.md` 的 “GPU-driven 后（2026-12-17）” 一节;Block 3 `wall 4.262ms / record 2.360ms / gpuTotal 4.223ms / CPU 忙碌 57.3%`,默认相机可见 3,516 / 剔除 6,500。
+- 诊断异步回读(2026-12-19 完成):只凭帧槽 fence 的复用时机,不 stall。
+  - 每个 `GpuDrivenFrame` 加一块 host-visible|coherent 回读缓冲(1,272B = `meshCounts` 212B + `commands` 1,060B),`EnsureStaticGpuData`/`UploadStaticGpuData` 里建好并常驻 map。
+  - 录制在 GPU-driven 段 finalize 之后、主 pass 之前:对 `meshCounts`/`commands` 各做一道 `ComputeShader/ShaderWrite → Transfer/TransferRead` barrier,再各录一条 `vkCmdCopyBuffer`。每帧 `barriers` 29 → 31,新增 GPU 流量 1,272B。
+  - 帧首等过本槽 fence 之后 `ConsumeCullReadback`(滞后 `k_MaxFramesInFlight` = 2 帧)读回:`visible = Σ meshCounts`,`culled = 实例总数 − visible`,并逐 mesh 核对 `commands[m].instanceCount == meshCounts[m]`。
+  - 诊断层:`FrameCounters` 加 `cullVisible`/`cullCulled`,`frames.csv` 加 `cull_visible`/`cull_culled` 两列,`main_instances` 改为 GPU 实际可见数(前两帧无回读值,记 0=没测;提交上限看 `input_items`),Tracy 加 `Draw/CullVisible`/`Draw/CullCulled`。
+  - 每 mesh 可见数写 `<runId>/cull_meshes.txt`(分布变化时重写,内容是 source_frame / total / visible / culled / command_instance_sum / command_count_mismatches + 53 行 `mesh_id count`)。
+- 验收(2026-12-19):
+  - Debug 5 个视角回读与 12-17 同步校验完全一致,全部 `command_count_mismatches=0`,验证层 0:默认 3,516;`(-220,30,-220,135,-15)` 9,952;`(40,26,44,180,15)` 1,129;`(40,4,44,0,-10)` 3,541;仰望 `(0,100,0,0,80)` 0。
+  - Debug 默认相机 `screenshot_frame90.bmp` 与 12-17 Block 2/3 截图 MD5 一致(`214c4e2b8d446e7612a32c72690ba1f7`)。
+  - Release 25 秒 ×3(`20261219-023757-aabf` / `20261219-023823-3742` / `20261219-023848-5f07`):`wall` 4.602ms、`record` 2.172ms、`gpuTotal` 4.566ms、CPU 忙碌 48.0%,hitch 0,验证层 0;稳态每行 `main_instances=3516`、`cull_visible=3516`、`cull_culled=6500`、`barriers=31`、`main_draws=53`、`input_items=10016`。数值落在 Block 3 三次运行自身的波动范围内(见 `baseline/BASELINE.md`)。

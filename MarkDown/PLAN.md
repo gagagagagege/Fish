@@ -235,8 +235,8 @@ Java 两边都要求类名是 `Main`、文件里不能有 `package`。
 | W12 | 11/30 – 12/06 | **M5：Renderer2D 完成** | 1000+ 精灵批处理、帧率稳定；**commit + push + 录 demo 截图** | ✅ 完成 · 差 demo 截图，见下注 |
 | W13 | 12/07 – 12/13 | **弹性周**（补欠 / 提前调研 bindless） | 前面落后的在这里补齐 | ➖ 未用上 |
 | W14 | 12/14 – 12/20 | Bindless 描述符 | Renderer2D 突破 64 纹理槽限制 | ✅ 完成 · 提前约 9 周，见下注 |
-| W15 | 12/21 – 12/27 | GPU-driven：indirect draw（**期末季，预期放低**） | | ⬜ 未开始 |
-| W16 | 12/28 – 01/03 | GPU-driven：compute culling（**期末季，预期放低**） | draw 决策在 GPU 侧 | ⬜ 未开始 |
+| W15 | 12/21 – 12/27 | GPU-driven：indirect draw（**期末季，预期放低**） | | ✅ 完成 · 提前，见下注 |
+| W16 | 12/28 – 01/03 | GPU-driven：compute culling（**期末季，预期放低**） | draw 决策在 GPU 侧 | ✅ 完成 · 提前，诊断异步回读 12-19 |
 | W17 | 01/04 – 01/10 | 收尾：demo 视频、README、过程文档 | 三件套齐 | ⬜ 未开始 |
 | W18 | 01/11 – 01/17 | 缓冲 + 提前批准备 | 简历定稿、内推已铺、项目讲解稿（3 分钟版 + 10 分钟版） | ⬜ 未开始 |
 
@@ -292,6 +292,14 @@ Java 两边都要求类名是 `Main`、文件里不能有 `package`。
 > 槽位改为析构归还、延迟两帧复用；set 1 拆成图像数组 + 采样器数组两条 binding。
 > 逐项记录在 `BINDLESS_REFACTOR_TODO.md` 第九节。
 > **画面仍需真人确认；帧时对比被后台游戏污染，待机器空闲时重测。**
+>
+> **W15/W16 是 2026-12-17 结清的**（表上日期 12/21–01/03，提前约 5 天/17 天）。
+> GPU-driven 5 个 Block（基础设施 → CPU 注册表 → 按 mesh 实例化 → GPU 剔除 → 收尾）完成：
+> 主 pass 53 条 indirect 命令 + cull/finalize compute + set 3 多缓冲；默认相机可见 3,516/10,016。
+> 设计、实际偏差与 Block 0–4 记录在 `MarkDown/GPU_DRIVEN_DESIGN.md`；
+> baseline 对比在 `baseline/BASELINE.md`；边界验证（resize/最小化还原/WM_CLOSE）验证层 0。
+> **2026-12-19 补**：每帧异步回读已接进诊断层（`frames.csv` 的 `cull_visible`/`cull_culled`、`main_instances` 改为 GPU 实际可见数、每 mesh 计数落 `cull_meshes.txt`；滞后 2 帧）。
+> **遗留**：阴影 pass 仍是 CPU 路径（下一步 HZB/阴影优化前再定）。
 
 ### 画面验收欠账登记
 

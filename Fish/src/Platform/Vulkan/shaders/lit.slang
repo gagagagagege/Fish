@@ -1,21 +1,28 @@
 // 3D 光照管线:位置 + 法线 + 贴图,片元做一个方向光 + 环境光 + 三档级联阴影。
 //
-// 相机和阴影数据从 set 2 的 UBO 读;逐物体的 model/颜色/贴图槽位从 set 0 的 dynamic UBO 读。
+// 相机和阴影数据从 set 2 的 UBO 读;逐物体的 model/颜色/贴图槽位从 set 3 的
+// StructuredBuffer 读。元素布局和 C++ ObjectUbo 逐字节一致(192B),用显式填充
+// 钉住 104~112 和 188~192 两段空洞,不依赖编译器对 float3 的对齐规则。
 // 颜色是线性值(交换链和贴图都是 sRGB,采样/写回由硬件转换)。
 
-struct ObjectUbo {
-    float4x4 model;
-    float4   color;
-    uint     texId;
-    uint     samplerId;
-    uint     normalTexId;    // 88,~0u 表示没有法线贴图
-    uint     normalSamplerId;// 92
-    float    roughness;      // 96
-    float    metallic;       // 100
-    float4x4 normalMatrix;   // 112,std140 的 16B 对齐
-    float3   emissive;       // 176,自发光
+struct InstanceData {
+    float4x4 model;           // 0
+    float4   color;           // 64
+    uint     texId;           // 80
+    uint     samplerId;       // 84
+    uint     normalTexId;     // 88,~0u 表示没有法线贴图
+    uint     normalSamplerId; // 92
+    float    roughness;       // 96
+    float    metallic;        // 100
+    float    pad0;            // 104
+    float    pad1;            // 108
+    float4x4 normalMatrix;    // 112
+    float3   emissive;        // 176,自发光
+    float    pad2;            // 188,补到 192
 };
-[[vk::binding(0, 0)]] ConstantBuffer<ObjectUbo> ubo;
+[[vk::binding(0, 3)]] StructuredBuffer<InstanceData> instances;
+// 剔除后的可见列表:每 mesh 预留 total 个槽位,前 count 个有效,存实例表下标。
+[[vk::binding(5, 3)]] StructuredBuffer<uint> visibleIds;
 
 struct MainCameraUbo {
     float4x4 viewProj;
@@ -61,18 +68,25 @@ struct VSOutput {
     float3 fragNormal;    // 世界空间,插值后要归一化
     float3 fragWorldPos;
     float  viewDepth;     // 透视下等于 clip.w
+    uint   instanceId;    // 实例表下标,整数输出按 flat 插值传给片元
 };
 
 [shader("vertex")]
-VSOutput vertMain(VSInput input) {
+VSOutput vertMain(VSInput input, uint instanceId : SV_InstanceID,
+                  uint startInstance : SV_StartInstanceLocation) {
     VSOutput output;
-    const float4 world = mul(ubo.model, float4(input.inPosition, 1.0));
+    // 间接绘制里 firstInstance = 该 mesh 的 base;槽位先查可见列表得到实例表下标。
+    const uint slot = instanceId + startInstance;
+    const uint id = visibleIds[slot];
+    const InstanceData inst = instances[id];
+    const float4 world = mul(inst.model, float4(input.inPosition, 1.0));
     const float4 clip  = mul(mainCamera.viewProj, world);
     output.pos          = clip;
     output.viewDepth    = clip.w;
     output.fragTexCoord = input.inTexCoord;
-    output.fragNormal   = mul((float3x3)ubo.normalMatrix, input.inNormal);
+    output.fragNormal   = mul((float3x3)inst.normalMatrix, input.inNormal);
     output.fragWorldPos = world.xyz;
+    output.instanceId   = id;
     return output;
 }
 
@@ -176,26 +190,27 @@ void CotangentFrame(float3 N, float3 worldPos, float2 uv, out float3 T, out floa
 
 [shader("fragment")]
 float4 fragMain(VSOutput vertIn) : SV_TARGET {
+    const InstanceData inst = instances[vertIn.instanceId];
     const float3 Ng = normalize(vertIn.fragNormal);
     const float3 L  = normalize(-lightCascade.lightDirection.xyz);
     const float3 V  = normalize(mainCamera.cameraPosition.xyz - vertIn.fragWorldPos);
 
-    float4 albedo = textures[NonUniformResourceIndex(ubo.texId)]
-        .Sample(samplers[NonUniformResourceIndex(ubo.samplerId)], vertIn.fragTexCoord)
-        * ubo.color;
+    float4 albedo = textures[NonUniformResourceIndex(inst.texId)]
+        .Sample(samplers[NonUniformResourceIndex(inst.samplerId)], vertIn.fragTexCoord)
+        * inst.color;
 
     // cube 的顶点法线是 Assimp 平滑出来的角法线,平面上会插值出明暗渐变,
     // 所以平面几何用 ddx/ddy 重建的面法线。球体这类光滑几何要用插值法线,
     // 否则一个三角面一个亮度。有法线贴图的一律按光滑表面处理(地面两者一致)。
     const float3 flatNormal = normalize(cross(ddx(vertIn.fragWorldPos), ddy(vertIn.fragWorldPos)));
-    float3 N = (ubo.normalTexId != 0xFFFFFFFFu)
+    float3 N = (inst.normalTexId != 0xFFFFFFFFu)
         ? Ng
         : (dot(flatNormal, Ng) < 0.0 ? -flatNormal : flatNormal);
 
     // 切线空间法线:把贴图里的方向转到世界空间。没有法线贴图时 N 保持几何法线。
-    if (ubo.normalTexId != 0xFFFFFFFFu) {
-        const float3 nTs = textures[NonUniformResourceIndex(ubo.normalTexId)]
-            .Sample(samplers[NonUniformResourceIndex(ubo.normalSamplerId)], vertIn.fragTexCoord)
+    if (inst.normalTexId != 0xFFFFFFFFu) {
+        const float3 nTs = textures[NonUniformResourceIndex(inst.normalTexId)]
+            .Sample(samplers[NonUniformResourceIndex(inst.normalSamplerId)], vertIn.fragTexCoord)
             .xyz * 2.0 - 1.0;
         float3 T, B;
         CotangentFrame(N, vertIn.fragWorldPos, vertIn.fragTexCoord, T, B);
@@ -225,9 +240,9 @@ float4 fragMain(VSOutput vertIn) : SV_TARGET {
     }
 
     // roughness 下限 0.045:alpha 到 0 时 D 在 H = N 处除零。
-    const float roughness = clamp(ubo.roughness, 0.045, 1.0);
+    const float roughness = clamp(inst.roughness, 0.045, 1.0);
     const float alpha = roughness * roughness;
-    const float metallic = saturate(ubo.metallic);
+    const float metallic = saturate(inst.metallic);
     const float3 F0 = lerp(float3(0.04, 0.04, 0.04), albedo.rgb, metallic);
 
     const float3 H = normalize(V + L);
@@ -304,7 +319,7 @@ float4 fragMain(VSOutput vertIn) : SV_TARGET {
     // 距离雾:视深三次方混向灰白;250 m 处 fog = 1,和阴影 far 解耦。
     const float fog = saturate(viewDepth / 250.0);
     const float3 fogColor = float3(0.8, 0.8, 0.8);
-    const float3 color = lerp(direct + ambient + envSpecular + ubo.emissive, fogColor, fog * fog * fog);
+    const float3 color = lerp(direct + ambient + envSpecular + inst.emissive, fogColor, fog * fog * fog);
 
     return float4(color, albedo.a);
 }

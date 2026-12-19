@@ -26,6 +26,8 @@
 #include <vector>
 
 namespace Fish {
+	inline constexpr uint32_t k_MaxFramesInFlight = 2;
+
 	class VulkanRendererAPI : public RendererAPI
 	{
 	public:
@@ -48,6 +50,7 @@ namespace Fish {
 		virtual void SubmitBatch(const DrawBatch& batch) override;
 
 		bool GetMeshBounds(MeshId id, glm::vec3& outMin, glm::vec3& outMax) const override;
+		uint32_t GetMeshCount() const override;
 
 		// 建 manifest、开 Session,并把设备/交换链信息填进去。
 		// 必须在 device / swapchain 建好之后调;场景规模在析构时补,由 Session 重写 manifest。
@@ -102,6 +105,7 @@ namespace Fish {
 
 		void createInstance();
 		void EnsureRenderState();
+		void RunComputeSmokeTest();
 
 		struct DeferredTexture
 		{
@@ -122,6 +126,11 @@ namespace Fish {
 		void EnsureIndexCapacity(uint32_t needed);
 		void UploadVertices(const MeshVertex* vertices, uint32_t count, uint32_t firstVertex);
 		void UploadIndices(const uint32_t* indices, uint32_t count, uint32_t firstIndex);
+		void EnsureStaticGpuData();
+		void UploadStaticGpuData();
+		void ComputeFrustumPlanes(const glm::mat4& viewProj);
+		void ConsumeCullReadback(uint32_t frameSlot);
+		void ValidateCullReadback(uint32_t frameSlot);
 		void ReclaimBuffers();
 
 		Diagnostics::SceneSummary BuildSceneSummary() const;
@@ -144,6 +153,44 @@ namespace Fish {
 		uint32_t m_VertexCount    = 0;   // 已经用了几个
 		uint32_t m_IndexCapacity  = 0;
 		uint32_t m_IndexCount     = 0;
+
+		// GPU-driven 静态数据:构建表上传一次。device-local,实例类在
+		// m_DeviceContext 之后声明,先于设备销毁。
+		Buffer                  m_InstanceDataBuffer;
+		Buffer                  m_BoundsBuffer;
+		Buffer                  m_InstanceMeshBuffer;
+		Buffer                  m_MeshCullInfoBuffer;
+
+		// 每帧槽的 GPU-driven 数据:计数、可见列表、间接命令、视锥平面 UBO,
+		// 以及各自指向这些 buffer 的 set 3 描述符集。
+		struct GpuDrivenFrame
+		{
+			Buffer                  meshCounts;
+			Buffer                  visibleIds;
+			Buffer                  commands;
+			Buffer                  frameUbo;
+			void*                   frameUboMapped = nullptr;
+			// 异步回读:每帧把 GPU 写的 meshCounts(偏移 0)和 commands(偏移 meshCounts 大小)
+			// 拷到这块 host 可见内存,下一轮复用本槽、等过 fence 之后在 ConsumeCullReadback 里读。
+			Buffer                  readback;
+			void*                   readbackMapped = nullptr;
+			uint64_t                lastRecordedFrame = 0;
+			vk::raii::DescriptorSet descriptorSet = nullptr;
+		};
+		std::array<GpuDrivenFrame, k_MaxFramesInFlight> m_GpuDrivenFrames{};
+		bool m_StaticGpuDataUploaded = false;
+		std::array<glm::vec4, 6> m_CurrentFrustumPlanes{};
+		uint64_t m_CullReadbackAtFrame = 0;
+		bool     m_CullReadbackDone = false;
+
+		// 异步回读:最近一次读回的 GPU 剔除总数,滞后 k_MaxFramesInFlight 帧。
+		bool     m_CullStatsValid = false;
+		uint64_t m_CullStatsSourceFrame = 0;
+		uint64_t m_CullVisible = 0;
+		uint64_t m_CullCulled = 0;
+		uint64_t m_LastLoggedCullVisible = ~0ull;
+		uint64_t m_LastLoggedCullCulled = ~0ull;
+		std::vector<uint32_t> m_LastWrittenCullCounts;
 
 		// 扩容换下来的旧 buffer 要等用到它的帧跑完再销毁。
 		struct DeferredBuffer
@@ -178,10 +225,16 @@ namespace Fish {
 		std::array<std::vector<vk::raii::ImageView>, k_MaxPointLights> m_PointShadowFaceViews;
 		vk::raii::Sampler        m_PointShadowSampler = nullptr;
 		Ref<Shader>              m_ShadowShader;
+		Ref<Shader>              m_CullShader;
+		Ref<Shader>              m_FinalizeShader;
 		Ref<Shader>              m_PostTonemapShader;
 		Ref<Shader>              m_PostFxaaShader;
 		Ref<Shader>              m_PostBloomBrightShader;
 		Ref<Shader>              m_PostBloomDownShader;
+
+		// 最小计算冒烟测试:只在 FS_COMPUTE_SMOKE_TEST 设置时加载并运行一次。
+		Ref<Shader>              m_ComputeTestShader;
+		bool                     m_ComputeSmokeTest = false;
 
 		// 离屏后处理目标,每个帧槽一张;swapchain 重建时按新 extent 重建。
 		// 16F 给主 pass 写线性 HDR;UNORM 给 tonemap pass 存手动编码的值。

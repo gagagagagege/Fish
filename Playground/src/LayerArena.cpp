@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <random>
 #include <string>
 
@@ -56,6 +57,12 @@ LayerArena::LayerArena()
 	BuildArena();
 
 	m_CameraController.SetPose({ 40.0f, 26.0f, 44.0f }, 0.0f, -28.0f);
+	// 诊断测试用:FS_ARENA_POSE="x,y,z,yaw,pitch" 覆盖默认相机位姿。
+	if (const char* pose = std::getenv("FS_ARENA_POSE")) {
+		float x = 0.0f, y = 0.0f, z = 0.0f, yaw = 0.0f, pitch = 0.0f;
+		if (std::sscanf(pose, "%f,%f,%f,%f,%f", &x, &y, &z, &yaw, &pitch) == 5)
+			m_CameraController.SetPose({ x, y, z }, yaw, pitch);
+	}
 	m_MainCameraId = Fish::Renderer::AddCamera(m_CameraController.GetCamera());
 	Fish::Renderer::SetPassCamera(Fish::RenderPass::Main, m_MainCameraId);
 	Fish::Renderer::SetLight({ .direction = k_LightDirection, .color = glm::vec3(0.35f) });
@@ -106,7 +113,7 @@ void LayerArena::Add(Fish::MeshId mesh, const glm::mat4& transform,
 	if (mesh == Fish::k_InvalidMeshId)
 		return;
 
-	m_Instances.push_back(Fish::Instance{
+	Fish::Renderer::SubmitStatic(Fish::Instance{
 		.meshId      = mesh,
 		.transform   = transform,
 		.color       = color,
@@ -318,7 +325,7 @@ void LayerArena::BuildArena()
 	const size_t totalCells = static_cast<size_t>(k_GridCols) * k_GridRows;
 	FS_CORE_INFO("LayerArena: {} instances, {} chess types, {} occupied / {} empty, "
 		"5 walls, {} wall cells",
-		m_Instances.size(), chess.size(), occupied, totalCells - occupied, wallCellCount);
+		Fish::Renderer::GetStaticInstanceCount(), chess.size(), occupied, totalCells - occupied, wallCellCount);
 }
 
 void LayerArena::OnUpdate(Fish::Timestep ts)
@@ -326,8 +333,6 @@ void LayerArena::OnUpdate(Fish::Timestep ts)
 	m_CameraController.OnUpdate(ts);
 
 	Fish::Renderer::SetClearColor({ 0.16f, 0.16f, 0.17f, 1.0f });
-	for (const Fish::Instance& instance : m_Instances)
-		Fish::Renderer::Submit(instance);
 }
 
 void LayerArena::OnEvent(Fish::Event& e)

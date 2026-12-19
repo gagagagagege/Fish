@@ -58,7 +58,9 @@ namespace Fish {
 
 		descriptorAllocator.AddShaderBindings(context, ReflectDescriptorBindings(words).bindings);
 
-		m_vertexInput = ReflectVertexInput(words, m_vertexEntry.c_str());
+		m_isCompute = ReflectComputeEntry(words, m_computeEntry);
+		if (!m_isCompute)
+			m_vertexInput = ReflectVertexInput(words, m_vertexEntry.c_str());
 
 		m_module = createShaderModule(code, context->device);
 	}

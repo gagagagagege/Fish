@@ -39,7 +39,11 @@ namespace Fish {
 		static void SetExposure(float ev);
 
 		static void EndScene();
+		// 旧的每帧提交入口,保留给以后的动态/非持久实例;当前静态实例用 SubmitStatic。
 		static void Submit(const Instance& instance);
+		// 静态实例注册一次:后端算世界 AABB / 法线矩阵后存进注册表。
+		static void SubmitStatic(const Instance& instance);
+		static size_t GetStaticInstanceCount();
 
 		static void BatchingSubmit(DrawBatch batch);
 

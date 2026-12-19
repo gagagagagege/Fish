@@ -42,8 +42,10 @@ namespace Fish {
 	{
 		return a.vertexModule == b.vertexModule
 			&& a.fragmentModule == b.fragmentModule
+			&& a.computeModule == b.computeModule
 			&& a.vertexEntry == b.vertexEntry
 			&& a.fragmentEntry == b.fragmentEntry
+			&& a.computeEntry == b.computeEntry
 			&& a.vertexStride == b.vertexStride
 			&& a.topology == b.topology
 			&& a.samples == b.samples
@@ -57,8 +59,10 @@ namespace Fish {
 		size_t seed = 0;
 		HashCombine(seed, std::hash<uint64_t>{}(HandleKey(desc.vertexModule)));
 		HashCombine(seed, std::hash<uint64_t>{}(HandleKey(desc.fragmentModule)));
+		HashCombine(seed, std::hash<uint64_t>{}(HandleKey(desc.computeModule)));
 		HashCombine(seed, std::hash<std::string_view>{}(desc.vertexEntry));
 		HashCombine(seed, std::hash<std::string_view>{}(desc.fragmentEntry));
+		HashCombine(seed, std::hash<std::string_view>{}(desc.computeEntry));
 		HashCombine(seed, std::hash<uint32_t>{}(desc.vertexStride));
 		HashCombine(seed, std::hash<int>{}(static_cast<int>(desc.topology)));
 		HashCombine(seed, std::hash<int>{}(static_cast<int>(desc.samples)));
@@ -103,6 +107,28 @@ namespace Fish {
 		}
 
 		const uint64_t createStartNs = Diagnostics::NowNs();
+
+		if (desc.computeModule != nullptr) {
+			const std::string computeEntry(desc.computeEntry);
+			const vk::PipelineShaderStageCreateInfo stage{
+				.stage = vk::ShaderStageFlagBits::eCompute,
+				.module = desc.computeModule,
+				.pName = computeEntry.c_str() };
+			vk::ComputePipelineCreateInfo computeInfo{};
+			computeInfo.stage = stage;
+			computeInfo.layout = *m_layout;
+
+			vk::raii::Pipeline pipeline(m_context->device, nullptr, computeInfo);
+
+			Diagnostics::StartupStats& startup = Diagnostics::Session::Get().MutableStartupStats();
+			startup.pipelineCreateNs += Diagnostics::NowNs() - createStartNs;
+			++startup.pipelineCacheMisses;
+			++startup.pipelineCount;
+
+			auto inserted = m_pipelines.emplace(desc, std::move(pipeline));
+			return inserted.first->second;
+		}
+
 		const VulkanVertexInput vertexInput = BuildVertexInput(reflectedVertexInput, desc.vertexStride);
 
 		// 深度-only 的管线(阴影 pass)没有颜色附件。colorFormat 用 eUndefined
@@ -217,6 +243,15 @@ namespace Fish {
 
 		auto inserted = m_pipelines.emplace(desc, std::move(pipeline));
 		return inserted.first->second;
+	}
+
+	vk::raii::Pipeline& PipelineCache::GetOrCreateCompute(vk::ShaderModule computeModule,
+		std::string_view computeEntry)
+	{
+		PipelineDesc desc;
+		desc.computeModule = computeModule;
+		desc.computeEntry = computeEntry;
+		return GetOrCreate(desc, ReflectedVertexInput{});
 	}
 
 }

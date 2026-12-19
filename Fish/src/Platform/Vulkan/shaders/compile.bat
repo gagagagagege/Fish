@@ -7,4 +7,7 @@ D:\Vulkan_SDK\Bin\slangc.exe post_bloom_bright.slang -target spirv -profile spir
 D:\Vulkan_SDK\Bin\slangc.exe post_bloom_down.slang -target spirv -profile spirv_1_4 -emit-spirv-directly -o post_bloom_down.spv
 D:\Vulkan_SDK\Bin\slangc.exe post_tonemap.slang -target spirv -profile spirv_1_4 -emit-spirv-directly -o post_tonemap.spv
 D:\Vulkan_SDK\Bin\slangc.exe post_fxaa.slang -target spirv -profile spirv_1_4 -emit-spirv-directly -o post_fxaa.spv
+D:\Vulkan_SDK\Bin\slangc.exe compute_test.slang -target spirv -profile spirv_1_4 -emit-spirv-directly -o compute_test.spv
+D:\Vulkan_SDK\Bin\slangc.exe cull.slang -target spirv -profile spirv_1_4 -emit-spirv-directly -o cull.spv
+D:\Vulkan_SDK\Bin\slangc.exe finalize.slang -target spirv -profile spirv_1_4 -emit-spirv-directly -o finalize.spv
 pause

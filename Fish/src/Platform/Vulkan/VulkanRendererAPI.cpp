@@ -16,6 +16,8 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -29,8 +31,8 @@ namespace Fish {
 			VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME,
 			VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME
 		};
-		constexpr uint32_t k_MaxFramesInFlight = 2;
 		constexpr uint32_t k_PointShadowResolution = 512;
+		constexpr uint32_t k_CullThreadsPerGroup = 64;
 
 		const float k_UnitQuad[4][2]     = { {-0.5f,-0.5f}, {0.5f,-0.5f}, {0.5f,0.5f}, {-0.5f,0.5f} };
 		const float k_UnitQuadUv[4][2]   = { {0.0f,0.0f}, {1.0f,0.0f}, {1.0f,1.0f}, {0.0f,1.0f} };
@@ -47,6 +49,40 @@ namespace Fish {
 		constexpr uint32_t k_InitialMeshCount    = 64;
 		constexpr uint32_t k_InitialMeshVertices = 65536;
 		constexpr uint32_t k_InitialMeshIndices  = 131072;
+
+		// GPU-driven 静态/每帧数据的 CPU 镜像。字段布局和 cull.slang / finalize.slang
+		// 里那份逐字节一致。
+		struct GpuInstanceBounds
+		{
+			glm::vec4 min;
+			glm::vec4 max;
+		};
+		static_assert(sizeof(GpuInstanceBounds) == 32, "GpuInstanceBounds 不是 32 字节");
+		static_assert(offsetof(GpuInstanceBounds, max) == 16, "GpuInstanceBounds.max 不在 16");
+
+		struct GpuMeshCullInfo
+		{
+			uint32_t base;
+			uint32_t indexCount;
+			uint32_t firstIndex;
+			int32_t  vertexOffset;
+		};
+		static_assert(sizeof(GpuMeshCullInfo) == 16, "GpuMeshCullInfo 不是 16 字节");
+		static_assert(offsetof(GpuMeshCullInfo, indexCount) == 4, "GpuMeshCullInfo.indexCount 不在 4");
+		static_assert(offsetof(GpuMeshCullInfo, firstIndex) == 8, "GpuMeshCullInfo.firstIndex 不在 8");
+		static_assert(offsetof(GpuMeshCullInfo, vertexOffset) == 12, "GpuMeshCullInfo.vertexOffset 不在 12");
+
+		struct GpuFrameCullUbo
+		{
+			glm::vec4 planes[6];
+			uint32_t  instanceCount;
+			uint32_t  meshCount;
+			uint32_t  pad0;
+			uint32_t  pad1;
+		};
+		static_assert(sizeof(GpuFrameCullUbo) == 112, "GpuFrameCullUbo 不是 112 字节");
+		static_assert(offsetof(GpuFrameCullUbo, instanceCount) == 96, "GpuFrameCullUbo.instanceCount 不在 96");
+		static_assert(offsetof(GpuFrameCullUbo, meshCount) == 100, "GpuFrameCullUbo.meshCount 不在 100");
 
 		glm::mat4 ResolvePassVP(const std::vector<glm::mat4>& cameraVPs,
 			const std::array<CameraId, k_RenderPassCount>& passCameras, RenderPass pass)
@@ -119,6 +155,25 @@ namespace Fish {
 			Diagnostics::Session::Get().Counters().barriers++;
 		}
 
+		// 只对一块 buffer 的屏障。GPU-driven 剔除的 compute→compute / compute→vertex 也走这里。
+		void bufferBarrier(vk::raii::CommandBuffer& commandBuffer, vk::Buffer buffer,
+			vk::PipelineStageFlags srcStage, vk::AccessFlags srcAccess,
+			vk::PipelineStageFlags dstStage, vk::AccessFlags dstAccess,
+			vk::DeviceSize offset, vk::DeviceSize size)
+		{
+			vk::BufferMemoryBarrier barrier{};
+			barrier.srcAccessMask = srcAccess;
+			barrier.dstAccessMask = dstAccess;
+			barrier.srcQueueFamilyIndex = vk::QueueFamilyIgnored;
+			barrier.dstQueueFamilyIndex = vk::QueueFamilyIgnored;
+			barrier.buffer = buffer;
+			barrier.offset = offset;
+			barrier.size = size;
+
+			commandBuffer.pipelineBarrier(srcStage, dstStage, vk::DependencyFlags{}, nullptr, barrier, nullptr);
+			Diagnostics::Session::Get().Counters().barriers++;
+		}
+
 		// RenderDoc 的 pass 名字。debug utils 扩展只在开验证层时才启用,
 		// 没启用时调 vkCmdBeginDebugUtilsLabelEXT 会踩空函数指针。
 		void BeginDebugLabel(vk::raii::CommandBuffer& commandBuffer, const char* name)
@@ -174,6 +229,21 @@ namespace Fish {
 		m_PostBloomDownShader = std::make_shared<VulkanShader>(m_DeviceContext.get(),
 			m_DescriptorAllocator, "PostBloomDown", "Fish/src/Platform/Vulkan/shaders/post_bloom_down.spv");
 
+		// GPU-driven 剔除/finalize 的 compute shader。同样必须在第一次
+		// EnsureRenderState 之前建好 —— 它们的 set 3 绑定要进 layout。
+		m_CullShader = std::make_shared<VulkanShader>(m_DeviceContext.get(),
+			m_DescriptorAllocator, "Cull", "Fish/src/Platform/Vulkan/shaders/cull.spv");
+		m_FinalizeShader = std::make_shared<VulkanShader>(m_DeviceContext.get(),
+			m_DescriptorAllocator, "Finalize", "Fish/src/Platform/Vulkan/shaders/finalize.spv");
+
+		// 最小计算冒烟测试:只有显式设置环境变量才加载测试 shader,平时不走这段。
+		// 必须在第一次 EnsureRenderState 之前建好,set 3 的 SSBO 绑定才会进 layout。
+		if (std::getenv("FS_COMPUTE_SMOKE_TEST")) {
+			m_ComputeTestShader = std::make_shared<VulkanShader>(m_DeviceContext.get(),
+				m_DescriptorAllocator, "ComputeTest", "Fish/src/Platform/Vulkan/shaders/compute_test.spv");
+			m_ComputeSmokeTest = true;
+		}
+
 		// 批的顶点缓冲每帧槽一份,槽数跟着帧在飞数走。真正的 Buffer 推迟到
 		// 第一次画那个批时才建 —— 那时才知道要多大。
 		for (BatchState& batch : m_Batches) {
@@ -189,6 +259,11 @@ namespace Fish {
 		}
 		if (const char* screenshotFrame = std::getenv("FS_DIAG_SCREENSHOT_FRAME")) {
 			m_ScreenshotAtFrame = std::strtoull(screenshotFrame, nullptr, 10);
+		}
+		// 诊断回读:在这一帧把 GPU 写的 commands/meshCounts/visibleIds 拷回 host,
+		// 和 CPU 用同一组平面算出的参考剔除逐 mesh 比对。只在指定帧做一次。
+		if (const char* readbackFrame = std::getenv("FS_CULL_READBACK_FRAME")) {
+			m_CullReadbackAtFrame = std::strtoull(readbackFrame, nullptr, 10);
 		}
 	}
 
@@ -684,6 +759,430 @@ namespace Fish {
 			static_cast<vk::DeviceSize>(firstIndex) * sizeof(uint32_t), bytes, m_TransientPool);
 	}
 
+	// 构建表已生成、第一次画帧时把静态实例数据上传一次,并建好每帧槽的
+	// GPU-driven 资源和两套 set 3。
+	void VulkanRendererAPI::EnsureStaticGpuData()
+	{
+		if (m_StaticGpuDataUploaded)
+			return;
+		if (!Registry().built())
+			return;
+		if (!m_DescriptorAllocator.hasLayout())
+			return;
+		if (InstanceTable().empty())
+			return;
+
+		UploadStaticGpuData();
+		m_StaticGpuDataUploaded = true;
+	}
+
+	void VulkanRendererAPI::UploadStaticGpuData()
+	{
+		const std::vector<Instance>& items = InstanceTable();
+		const InstanceRegistry& registry = Registry();
+
+		// 实例数据:字段和 ObjectUbo 一一对应,法线矩阵用注册时算好的。
+		std::vector<ObjectUbo> data(items.size());
+		const std::vector<glm::mat4>& normalMatrices = registry.normalMatrices();
+		FS_CORE_ASSERT(normalMatrices.size() == items.size(), "实例表和法线矩阵数量不一致");
+		for (size_t i = 0; i < items.size(); ++i) {
+			const Instance& instance = items[i];
+			data[i] = ObjectUbo{
+				.model           = instance.transform,
+				.color           = instance.color,
+				.texId           = instance.textureSlot,
+				.samplerId       = instance.samplerSlot,
+				.normalTexId     = instance.normalmap_slot,
+				.normalSamplerId = instance.normalmapSamplerSlot,
+				.roughness       = instance.roughness,
+				.metallic        = instance.metallic,
+				.normalMatrix    = normalMatrices[i],
+				.emissive        = instance.emissive };
+		}
+
+		const uint32_t meshCount = static_cast<uint32_t>(m_Meshes.size());
+		const std::vector<uint32_t>& meshBase = registry.meshBase();
+		const std::vector<uint32_t>& meshTotal = registry.meshTotal();
+		const std::vector<glm::vec4>& boundsMin = registry.boundsMin();
+		const std::vector<glm::vec4>& boundsMax = registry.boundsMax();
+		FS_CORE_ASSERT(meshBase.size() == meshCount && meshTotal.size() == meshCount,
+			"构建表的 mesh 数和后端 mesh 表不一致");
+		FS_CORE_ASSERT(boundsMin.size() == items.size() && boundsMax.size() == items.size(),
+			"构建表的包围盒数量和实例总数不一致");
+
+		uint64_t totalInstances = 0;
+		for (uint32_t meshId = 0; meshId < meshCount; ++meshId)
+			totalInstances += meshTotal[meshId];
+		FS_CORE_ASSERT(totalInstances == items.size(),
+			"实例表里有无效 meshId 或分桶计数和实例总数对不上");
+
+		// 剔除用的静态数据:世界 AABB 用 32B AoS,meshId 单独一列。
+		std::vector<GpuInstanceBounds> bounds(items.size());
+		std::vector<uint32_t> instanceMesh(items.size());
+		for (size_t i = 0; i < items.size(); ++i) {
+			bounds[i] = GpuInstanceBounds{ .min = boundsMin[i], .max = boundsMax[i] };
+			instanceMesh[i] = items[i].meshId;
+		}
+
+		// finalize 用的静态几何信息:每个 mesh 16B。
+		std::vector<GpuMeshCullInfo> meshCullInfo(meshCount);
+		for (uint32_t meshId = 0; meshId < meshCount; ++meshId) {
+			const Mesh& mesh = m_Meshes[meshId];
+			if (meshTotal[meshId] > 0)
+				FS_CORE_ASSERT(mesh.indexCount > 0, "间接绘制要求静态 mesh 有索引");
+			meshCullInfo[meshId] = GpuMeshCullInfo{
+				.base         = meshBase[meshId],
+				.indexCount   = mesh.indexCount,
+				.firstIndex   = mesh.firstIndex,
+				.vertexOffset = static_cast<int32_t>(mesh.firstVertex) };
+		}
+
+		const vk::PhysicalDeviceLimits limits =
+			m_DeviceContext->physicalDevice.getProperties().limits;
+		FS_CORE_ASSERT(limits.maxDrawIndirectCount >= meshCount,
+			"设备 maxDrawIndirectCount 小于 mesh 数");
+		const uint32_t cullGroups = static_cast<uint32_t>(
+			(items.size() + k_CullThreadsPerGroup - 1) / k_CullThreadsPerGroup);
+		FS_CORE_ASSERT(limits.maxComputeWorkGroupCount[0] >= cullGroups,
+			"设备 maxComputeWorkGroupCount 小于 cull 组数");
+
+		// ---- 静态 SSBO,一次上传 ----
+		const vk::DeviceSize instanceBytes =
+			static_cast<vk::DeviceSize>(data.size()) * sizeof(ObjectUbo);
+		m_InstanceDataBuffer = Buffer::createDeviceLocal(data.data(), instanceBytes,
+			vk::BufferUsageFlagBits::eStorageBuffer,
+			m_DeviceContext.get(), m_TransientPool);
+
+		const vk::DeviceSize boundsBytes =
+			static_cast<vk::DeviceSize>(bounds.size()) * sizeof(GpuInstanceBounds);
+		m_BoundsBuffer = Buffer::createDeviceLocal(bounds.data(), boundsBytes,
+			vk::BufferUsageFlagBits::eStorageBuffer,
+			m_DeviceContext.get(), m_TransientPool);
+
+		const vk::DeviceSize instanceMeshBytes =
+			static_cast<vk::DeviceSize>(instanceMesh.size()) * sizeof(uint32_t);
+		m_InstanceMeshBuffer = Buffer::createDeviceLocal(instanceMesh.data(), instanceMeshBytes,
+			vk::BufferUsageFlagBits::eStorageBuffer,
+			m_DeviceContext.get(), m_TransientPool);
+
+		const vk::DeviceSize meshCullInfoBytes =
+			static_cast<vk::DeviceSize>(meshCullInfo.size()) * sizeof(GpuMeshCullInfo);
+		m_MeshCullInfoBuffer = Buffer::createDeviceLocal(meshCullInfo.data(), meshCullInfoBytes,
+			vk::BufferUsageFlagBits::eStorageBuffer,
+			m_DeviceContext.get(), m_TransientPool);
+
+		// ---- 每帧槽资源 + set 3 ----
+		const vk::DeviceSize meshCountsBytes = static_cast<vk::DeviceSize>(meshCount) * sizeof(uint32_t);
+		const vk::DeviceSize visibleIdsBytes = static_cast<vk::DeviceSize>(items.size()) * sizeof(uint32_t);
+		const vk::DeviceSize commandBytes =
+			static_cast<vk::DeviceSize>(meshCount) * sizeof(vk::DrawIndexedIndirectCommand);
+		const vk::DeviceSize frameUboBytes = sizeof(GpuFrameCullUbo);
+
+		for (uint32_t slot = 0; slot < k_MaxFramesInFlight; ++slot) {
+			GpuDrivenFrame& frame = m_GpuDrivenFrames[slot];
+
+			frame.meshCounts = Buffer(meshCountsBytes,
+				vk::BufferUsageFlagBits::eStorageBuffer |
+				vk::BufferUsageFlagBits::eTransferDst |
+				vk::BufferUsageFlagBits::eTransferSrc,
+				vk::MemoryPropertyFlagBits::eDeviceLocal, m_DeviceContext.get());
+			frame.visibleIds = Buffer(visibleIdsBytes,
+				vk::BufferUsageFlagBits::eStorageBuffer |
+				vk::BufferUsageFlagBits::eTransferSrc,
+				vk::MemoryPropertyFlagBits::eDeviceLocal, m_DeviceContext.get());
+			frame.commands = Buffer(commandBytes,
+				vk::BufferUsageFlagBits::eStorageBuffer |
+				vk::BufferUsageFlagBits::eIndirectBuffer |
+				vk::BufferUsageFlagBits::eTransferSrc,
+				vk::MemoryPropertyFlagBits::eDeviceLocal, m_DeviceContext.get());
+			frame.frameUbo = Buffer(frameUboBytes, vk::BufferUsageFlagBits::eUniformBuffer,
+				vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+				m_DeviceContext.get());
+			frame.frameUboMapped = frame.frameUbo.map(0, frameUboBytes);
+
+			// 异步回读目标:GPU 每帧把 meshCounts(偏移 0)和 commands(偏移 meshCountsBytes)
+			// 拷进来,host 在下一轮复用时读。
+			const vk::DeviceSize readbackBytes = meshCountsBytes + commandBytes;
+			frame.readback = Buffer(readbackBytes, vk::BufferUsageFlagBits::eTransferDst,
+				vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+				m_DeviceContext.get());
+			frame.readbackMapped = frame.readback.map(0, readbackBytes);
+			frame.lastRecordedFrame = 0;
+
+			frame.descriptorSet = m_DescriptorAllocator.allocateSet(k_GpuDrivenSet);
+			m_DescriptorAllocator.writeStorageBuffer(frame.descriptorSet, k_InstanceDataBinding,
+				vk::DescriptorBufferInfo{ .buffer = *m_InstanceDataBuffer.getHandle(),
+					.offset = 0, .range = instanceBytes });
+			m_DescriptorAllocator.writeStorageBuffer(frame.descriptorSet, k_BoundsBinding,
+				vk::DescriptorBufferInfo{ .buffer = *m_BoundsBuffer.getHandle(),
+					.offset = 0, .range = boundsBytes });
+			m_DescriptorAllocator.writeStorageBuffer(frame.descriptorSet, k_InstanceMeshBinding,
+				vk::DescriptorBufferInfo{ .buffer = *m_InstanceMeshBuffer.getHandle(),
+					.offset = 0, .range = instanceMeshBytes });
+			m_DescriptorAllocator.writeStorageBuffer(frame.descriptorSet, k_MeshCullInfoBinding,
+				vk::DescriptorBufferInfo{ .buffer = *m_MeshCullInfoBuffer.getHandle(),
+					.offset = 0, .range = meshCullInfoBytes });
+			m_DescriptorAllocator.writeStorageBuffer(frame.descriptorSet, k_MeshCountsBinding,
+				vk::DescriptorBufferInfo{ .buffer = *frame.meshCounts.getHandle(),
+					.offset = 0, .range = meshCountsBytes });
+			m_DescriptorAllocator.writeStorageBuffer(frame.descriptorSet, k_VisibleIdsBinding,
+				vk::DescriptorBufferInfo{ .buffer = *frame.visibleIds.getHandle(),
+					.offset = 0, .range = visibleIdsBytes });
+			m_DescriptorAllocator.writeStorageBuffer(frame.descriptorSet, k_CommandsBinding,
+				vk::DescriptorBufferInfo{ .buffer = *frame.commands.getHandle(),
+					.offset = 0, .range = commandBytes });
+			m_DescriptorAllocator.writeUniformBuffer(frame.descriptorSet, k_FrameCullUboBinding,
+				vk::DescriptorBufferInfo{ .buffer = *frame.frameUbo.getHandle(),
+					.offset = 0, .range = frameUboBytes });
+		}
+
+		FS_CORE_INFO("GPU-driven 静态数据已上传: {} 实例, {} mesh;"
+			" per-frame: meshCounts {}B, visibleIds {}B, commands {}B, frameUbo {}B (x{})",
+			items.size(), meshCount, meshCountsBytes, visibleIdsBytes, commandBytes,
+			frameUboBytes, k_MaxFramesInFlight);
+	}
+
+	// 从主相机 viewProj 提取 6 个视锥平面。约定和 ShadowCascadeCamera::Fit 一致:
+	// Vulkan 深度 [0,1],近平面是第 3 行,远平面是第 4 行减第 3 行;法线朝视锥内。
+	void VulkanRendererAPI::ComputeFrustumPlanes(const glm::mat4& viewProj)
+	{
+		const auto row = [&viewProj](int r) {
+			return glm::vec4(viewProj[0][r], viewProj[1][r], viewProj[2][r], viewProj[3][r]);
+		};
+		const auto normalizePlane = [](const glm::vec4& plane) {
+			const float length = glm::length(glm::vec3(plane));
+			return length > 0.0f ? plane / length : plane;
+		};
+		const glm::vec4 r0 = row(0);
+		const glm::vec4 r1 = row(1);
+		const glm::vec4 r2 = row(2);
+		const glm::vec4 r3 = row(3);
+		m_CurrentFrustumPlanes[0] = normalizePlane(r0 + r3); // left
+		m_CurrentFrustumPlanes[1] = normalizePlane(r3 - r0); // right
+		m_CurrentFrustumPlanes[2] = normalizePlane(r1 + r3); // bottom
+		m_CurrentFrustumPlanes[3] = normalizePlane(r3 - r1); // top
+		m_CurrentFrustumPlanes[4] = normalizePlane(r2);      // near
+		m_CurrentFrustumPlanes[5] = normalizePlane(r3 - r2); // far
+	}
+
+	// 异步回读:从本帧槽的 host 可见 readback 内存里读 meshCounts 和 commands,
+	// 求和得到 GPU 实际可见 / 剔除的实例总数,逐 mesh 核对 commands.instanceCount
+	// 和 meshCounts 一致,并把每 mesh 可见数写到 <OutputDir>/cull_meshes.txt
+	// (分布变化时才重写)。只在帧首等过本槽 fence 之后调;滞后 k_MaxFramesInFlight 帧。
+	void VulkanRendererAPI::ConsumeCullReadback(uint32_t frameSlot)
+	{
+		GpuDrivenFrame& gpuFrame = m_GpuDrivenFrames[frameSlot];
+		if (gpuFrame.lastRecordedFrame == 0 || gpuFrame.readbackMapped == nullptr)
+			return;
+
+		const uint64_t sourceFrame = gpuFrame.lastRecordedFrame;
+		gpuFrame.lastRecordedFrame = 0;
+
+		const uint32_t meshCount = static_cast<uint32_t>(m_Meshes.size());
+		const vk::DeviceSize meshCountsBytes =
+			static_cast<vk::DeviceSize>(meshCount) * sizeof(uint32_t);
+		const auto* bytes = static_cast<const uint8_t*>(gpuFrame.readbackMapped);
+
+		std::vector<uint32_t> meshCounts(meshCount);
+		memcpy(meshCounts.data(), bytes, static_cast<size_t>(meshCountsBytes));
+		std::vector<vk::DrawIndexedIndirectCommand> commands(meshCount);
+		memcpy(commands.data(), bytes + meshCountsBytes,
+			static_cast<size_t>(meshCount) * sizeof(vk::DrawIndexedIndirectCommand));
+
+		uint64_t visible = 0;
+		uint64_t commandInstances = 0;
+		uint32_t mismatches = 0;
+		for (uint32_t m = 0; m < meshCount; ++m) {
+			visible += meshCounts[m];
+			commandInstances += commands[m].instanceCount;
+			if (commands[m].instanceCount != meshCounts[m]) {
+				if (mismatches < 8) {
+					FS_CORE_ERROR("cull async readback mismatch mesh {}: meshCounts={} commands.instanceCount={}",
+						m, meshCounts[m], commands[m].instanceCount);
+				}
+				++mismatches;
+			}
+		}
+		if (mismatches > 0) {
+			FS_CORE_ERROR("cull async readback: {} mesh count mismatches (source frame {})",
+				mismatches, sourceFrame);
+		}
+
+		const uint64_t total = InstanceTable().size();
+		const uint64_t culled = total >= visible ? total - visible : 0;
+
+		m_CullStatsSourceFrame = sourceFrame;
+		m_CullVisible = visible;
+		m_CullCulled = culled;
+		m_CullStatsValid = true;
+
+		if (visible != m_LastLoggedCullVisible || culled != m_LastLoggedCullCulled) {
+			m_LastLoggedCullVisible = visible;
+			m_LastLoggedCullCulled = culled;
+			FS_CORE_INFO("cull async readback (source frame {}): visible {}/{}, culled {}, "
+				"command instance sum {}, mismatches {}",
+				sourceFrame, visible, total, culled, commandInstances, mismatches);
+		}
+
+		// 每 mesh 可见数写文本文件;分布(不只是总数)变了才重写。
+		if (meshCounts != m_LastWrittenCullCounts) {
+			m_LastWrittenCullCounts = meshCounts;
+			const std::filesystem::path path =
+				std::filesystem::path(Diagnostics::Session::Get().OutputDir()) / "cull_meshes.txt";
+			std::ofstream out(path, std::ios::out | std::ios::trunc);
+			if (!out) {
+				FS_CORE_WARN("cull async readback: 写不了 {}", path.string());
+			}
+			else {
+				out << "# cull per-mesh visible counts (async readback, rewritten when distribution changes)\n";
+				out << "source_frame " << sourceFrame << "\n";
+				out << "total " << total << "\n";
+				out << "visible " << visible << "\n";
+				out << "culled " << culled << "\n";
+				out << "command_instance_sum " << commandInstances << "\n";
+				out << "command_count_mismatches " << mismatches << "\n";
+				out << "mesh_count " << meshCount << "\n";
+				out << "# mesh_id visible_count\n";
+				for (uint32_t m = 0; m < meshCount; ++m)
+					out << m << ' ' << meshCounts[m] << '\n';
+			}
+		}
+	}
+
+	// 诊断回读:把指定帧槽的 commands / meshCounts / visibleIds 拷回 host,
+	// 和 CPU 用同一组平面算出的参考剔除逐 mesh 比对,并把该帧的 mainInstances
+	// 改成 GPU 实际可见数。只在 FS_CULL_READBACK_FRAME 指定的那一帧调用。
+	void VulkanRendererAPI::ValidateCullReadback(uint32_t frameSlot)
+	{
+		const std::vector<Instance>& items = InstanceTable();
+		const InstanceRegistry& registry = Registry();
+		const uint32_t instanceCount = static_cast<uint32_t>(items.size());
+		const uint32_t meshCount = static_cast<uint32_t>(m_Meshes.size());
+		const GpuDrivenFrame& frame = m_GpuDrivenFrames[frameSlot];
+
+		const auto readbackBuffer = [&](const Buffer& src, vk::DeviceSize bytes) -> std::vector<uint8_t>
+		{
+			Buffer staging(bytes, vk::BufferUsageFlagBits::eTransferDst,
+				vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+				m_DeviceContext.get());
+			staging.copyBuffer(src.getHandle(), 0, 0, bytes, m_TransientPool);
+			std::vector<uint8_t> result(static_cast<size_t>(bytes));
+			memcpy(result.data(), staging.map(0, bytes), static_cast<size_t>(bytes));
+			staging.unmap();
+			return result;
+		};
+
+		const vk::DeviceSize commandBytes =
+			static_cast<vk::DeviceSize>(meshCount) * sizeof(vk::DrawIndexedIndirectCommand);
+		const std::vector<vk::DrawIndexedIndirectCommand> gpuCommands =
+			[&] {
+				const std::vector<uint8_t> bytes = readbackBuffer(frame.commands, commandBytes);
+				std::vector<vk::DrawIndexedIndirectCommand> out(meshCount);
+				memcpy(out.data(), bytes.data(), static_cast<size_t>(commandBytes));
+				return out;
+			}();
+
+		const vk::DeviceSize meshCountsBytes = static_cast<vk::DeviceSize>(meshCount) * sizeof(uint32_t);
+		const std::vector<uint32_t> gpuMeshCounts =
+			[&] {
+				const std::vector<uint8_t> bytes = readbackBuffer(frame.meshCounts, meshCountsBytes);
+				std::vector<uint32_t> out(meshCount);
+				memcpy(out.data(), bytes.data(), static_cast<size_t>(meshCountsBytes));
+				return out;
+			}();
+
+		const vk::DeviceSize visibleIdsBytes = static_cast<vk::DeviceSize>(instanceCount) * sizeof(uint32_t);
+		const std::vector<uint32_t> gpuVisibleIds =
+			[&] {
+				const std::vector<uint8_t> bytes = readbackBuffer(frame.visibleIds, visibleIdsBytes);
+				std::vector<uint32_t> out(instanceCount);
+				memcpy(out.data(), bytes.data(), static_cast<size_t>(visibleIdsBytes));
+				return out;
+			}();
+
+		// CPU 参考:和 cull.slang 同样的中心/半长测试。
+		const std::vector<glm::vec4>& boundsMin = registry.boundsMin();
+		const std::vector<glm::vec4>& boundsMax = registry.boundsMax();
+		std::vector<uint8_t> cpuVisible(instanceCount, 0);
+		std::vector<uint32_t> cpuCounts(meshCount, 0);
+		uint32_t cpuTotal = 0;
+		for (uint32_t i = 0; i < instanceCount; ++i) {
+			const glm::vec3 center = (glm::vec3(boundsMin[i]) + glm::vec3(boundsMax[i])) * 0.5f;
+			const glm::vec3 extent = (glm::vec3(boundsMax[i]) - glm::vec3(boundsMin[i])) * 0.5f;
+			bool visible = true;
+			for (const glm::vec4& plane : m_CurrentFrustumPlanes) {
+				const float distance = glm::dot(glm::vec3(plane), center) + plane.w;
+				const float radius = glm::dot(glm::abs(glm::vec3(plane)), extent);
+				if (distance + radius < 0.0f) {
+					visible = false;
+					break;
+				}
+			}
+			cpuVisible[i] = visible ? 1 : 0;
+			if (visible) {
+				if (items[i].meshId < meshCount)
+					++cpuCounts[items[i].meshId];
+				++cpuTotal;
+			}
+		}
+
+		uint32_t gpuTotal = 0;
+		uint32_t mismatches = 0;
+		uint32_t invalidIds = 0;
+		uint32_t duplicates = 0;
+		std::vector<uint8_t> seen(instanceCount, 0);
+		const std::vector<uint32_t>& meshBase = registry.meshBase();
+
+		for (uint32_t m = 0; m < meshCount; ++m) {
+			const Mesh& mesh = m_Meshes[m];
+			const vk::DrawIndexedIndirectCommand& cmd = gpuCommands[m];
+			if (cmd.instanceCount != gpuMeshCounts[m] || cmd.instanceCount != cpuCounts[m]) {
+				if (mismatches < 8) {
+					FS_CORE_ERROR("cull readback mismatch mesh {}: command={} count={} cpu={}",
+						m, cmd.instanceCount, gpuMeshCounts[m], cpuCounts[m]);
+				}
+				++mismatches;
+			}
+			if (cmd.indexCount != mesh.indexCount || cmd.firstIndex != mesh.firstIndex ||
+				cmd.vertexOffset != static_cast<int32_t>(mesh.firstVertex) ||
+				cmd.firstInstance != meshBase[m]) {
+				if (mismatches < 8)
+					FS_CORE_ERROR("cull readback command field mismatch mesh {}", m);
+				++mismatches;
+			}
+			gpuTotal += cmd.instanceCount;
+
+			// 检查可见列表前 count 个槽位:合法、属于该 mesh、CPU 也判可见、无重复。
+			for (uint32_t slot = 0; slot < cmd.instanceCount && slot < instanceCount; ++slot) {
+				const uint32_t index = meshBase[m] + slot;
+				if (index >= instanceCount) { ++invalidIds; continue; }
+				const uint32_t id = gpuVisibleIds[index];
+				if (id >= instanceCount || items[id].meshId != m || !cpuVisible[id]) {
+					if (invalidIds < 8)
+						FS_CORE_ERROR("cull readback invalid visibleIds edge: mesh {} slot {} id {}", m, slot, id);
+					++invalidIds;
+					continue;
+				}
+				if (seen[id] != 0)
+					++duplicates;
+				seen[id] = 1;
+			}
+		}
+
+		if (gpuTotal != cpuTotal) {
+			FS_CORE_ERROR("cull readback total mismatch: gpu={} cpu={}", gpuTotal, cpuTotal);
+			++mismatches;
+		}
+		if (invalidIds > 0 || duplicates > 0)
+			FS_CORE_ERROR("cull readback visibleIds problems: invalid={} duplicates={}", invalidIds, duplicates);
+
+		// 回读帧的 mainInstances 用 GPU 实际可见数;普通帧仍是提交上限。
+		Diagnostics::Session::Get().Counters().mainInstances = gpuTotal;
+
+		FS_CORE_INFO("cull readback: gpu visible {}/{} (culled {}), meshes={}, mismatches={}, invalidIds={}, duplicates={}",
+			gpuTotal, instanceCount, instanceCount - gpuTotal, meshCount, mismatches, invalidIds, duplicates);
+	}
+
 	MeshId VulkanRendererAPI::CreateMesh(const MeshVertex* vertices, uint32_t vertexCount,
 		const uint32_t* indices, uint32_t indexCount)
 	{
@@ -716,6 +1215,7 @@ namespace Fish {
 
 		EnsureMeshCapacity();
 		m_Meshes.push_back(mesh);
+		FS_CORE_ASSERT(!m_StaticGpuDataUploaded, "静态数据上传后不能再新增 mesh");
 		return static_cast<MeshId>(m_Meshes.size() - 1);
 	}
 
@@ -726,6 +1226,11 @@ namespace Fish {
 		outMin = m_Meshes[id].aabbMin;
 		outMax = m_Meshes[id].aabbMax;
 		return true;
+	}
+
+	uint32_t VulkanRendererAPI::GetMeshCount() const
+	{
+		return static_cast<uint32_t>(m_Meshes.size());
 	}
 
 	void VulkanRendererAPI::ReclaimBuffers()
@@ -793,6 +1298,70 @@ namespace Fish {
 				.stageFlags = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
 				.offset = 0,
 				.size = sizeof(PostPushConstants) } });
+
+		if (m_ComputeSmokeTest) {
+			m_ComputeSmokeTest = false;
+			RunComputeSmokeTest();
+		}
+	}
+
+	void VulkanRendererAPI::RunComputeSmokeTest()
+	{
+		constexpr uint32_t kElementCount = 64;
+		constexpr vk::DeviceSize kByteSize = kElementCount * sizeof(uint32_t);
+
+		auto shader = std::dynamic_pointer_cast<VulkanShader>(m_ComputeTestShader);
+		FS_CORE_ASSERT(shader && shader->isCompute(), "compute 测试 shader 不是 compute 模块");
+
+		// 一块 device-local 的 SSBO 给 shader 写,一块 host-visible 的读回缓冲。
+		Buffer storage(kByteSize,
+			vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferSrc,
+			vk::MemoryPropertyFlagBits::eDeviceLocal, m_DeviceContext.get());
+		Buffer readback(kByteSize,
+			vk::BufferUsageFlagBits::eTransferDst,
+			vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+			m_DeviceContext.get());
+
+		vk::raii::DescriptorSet set = m_DescriptorAllocator.allocateSet(k_GpuDrivenSet);
+		const vk::DescriptorBufferInfo info{
+			.buffer = *storage.getHandle(), .offset = 0, .range = kByteSize };
+		m_DescriptorAllocator.writeStorageBuffer(set, 0, info);
+
+		vk::raii::Pipeline& pipeline = m_PipelineCache->GetOrCreateCompute(
+			shader->module(), shader->computeEntry());
+
+		vk::raii::CommandBuffer cmd = beginSingleTimeCommands(m_DeviceContext.get(), m_TransientPool);
+		cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *pipeline);
+		cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute,
+			m_PipelineCache->layout(), k_GpuDrivenSet, *set, nullptr);
+		cmd.dispatch(kElementCount / 64, 1, 1);
+		bufferBarrier(cmd, *storage.getHandle(),
+			vk::PipelineStageFlagBits::eComputeShader,
+			vk::AccessFlags(vk::AccessFlagBits::eShaderWrite),
+			vk::PipelineStageFlagBits::eTransfer,
+			vk::AccessFlags(vk::AccessFlagBits::eTransferRead),
+			0, kByteSize);
+		cmd.copyBuffer(*storage.getHandle(), *readback.getHandle(),
+			vk::BufferCopy{ .size = kByteSize });
+		bufferBarrier(cmd, *readback.getHandle(),
+			vk::PipelineStageFlagBits::eTransfer,
+			vk::AccessFlags(vk::AccessFlagBits::eTransferWrite),
+			vk::PipelineStageFlagBits::eHost,
+			vk::AccessFlags(vk::AccessFlagBits::eHostRead),
+			0, kByteSize);
+		endSingleTimeCommands(m_DeviceContext.get(), cmd);
+
+		const uint32_t* values = static_cast<const uint32_t*>(readback.map(0, kByteSize));
+		for (uint32_t i = 0; i < kElementCount; ++i) {
+			if (values[i] != i + 1) {
+				const uint32_t actual = values[i];
+				readback.unmap();
+				throw std::runtime_error("compute smoke test 失败: data[" + std::to_string(i) +
+					"] = " + std::to_string(actual) + ",期望 " + std::to_string(i + 1));
+			}
+		}
+		readback.unmap();
+		FS_CORE_INFO("compute smoke test 通过: {}/{} 一致", kElementCount, kElementCount);
 	}
 
 	VulkanRendererAPI::~VulkanRendererAPI()
@@ -949,7 +1518,6 @@ namespace Fish {
 			state.vertices.clear();
 	}
 
-	//TODO: item循环里的dynamic_cast
 	void VulkanRendererAPI::DrawFrame(const std::vector<Instance>& items, const Light& light,
 		const std::vector<glm::mat4>& cameraVPs,
 		const std::vector<glm::vec3>& cameraPositions,
@@ -980,8 +1548,10 @@ namespace Fish {
 			std::min(pointLights.size(), static_cast<size_t>(k_MaxPointLights)));
 
 		EnsureRenderState();
+		EnsureStaticGpuData();
 
 		const glm::mat4 mainVP = ResolvePassVP(cameraVPs, passCameras, RenderPass::Main);
+		ComputeFrustumPlanes(mainVP);
 
 		m_LastScene.hasCameraVP = true;
 		for (int column = 0; column < 4; ++column)
@@ -1003,6 +1573,22 @@ namespace Fish {
 			if (m_DeviceContext->device.waitForFences(*frame.inFlightFence(), vk::True, UINT64_MAX) != vk::Result::eSuccess) {
 				throw std::runtime_error("failed to wait for in-flight fence");
 			}
+		}
+
+		// 等过 fence 之后这一槽的 readback 里是上一轮(滞后 k_MaxFramesInFlight 帧)的
+		// 剔除结果,读回来算可见/剔除总数。
+		m_CullStatsValid = false;
+		if (diag.Active() && m_StaticGpuDataUploaded && !items.empty())
+			ConsumeCullReadback(frameSlot);
+
+		// 等过 fence 之后这一槽的 frameUbo 才安全可写;写本帧的视锥平面和数量。
+		if (m_StaticGpuDataUploaded && !items.empty()) {
+			GpuFrameCullUbo frameCull{};
+			for (int i = 0; i < 6; ++i)
+				frameCull.planes[i] = m_CurrentFrustumPlanes[i];
+			frameCull.instanceCount = static_cast<uint32_t>(items.size());
+			frameCull.meshCount = static_cast<uint32_t>(m_Meshes.size());
+			memcpy(m_GpuDrivenFrames[frameSlot].frameUboMapped, &frameCull, sizeof(frameCull));
 		}
 
 		// 等过这一槽的 fence 之后,上一轮写进去的时间戳才可读。读的是"上一轮"
@@ -1065,7 +1651,8 @@ namespace Fish {
 		// 阴影 pass 和主 pass 共用同一个逐物体 UBO 环。阴影列表按级联剔除,
 		// 同一实例可能同时落进多个级联,所以不能按 items.size() * 2 估。
 		// 点光 cube 每个面复用同一批 offset,所以每盏灯只按列表大小算一次。
-		uint32_t objectPushes = static_cast<uint32_t>(items.size());
+		// 主 pass 的实例数据走 set 3 的 SSBO,不再进这个环。
+		uint32_t objectPushes = 0;
 		for (const std::vector<uint32_t>& list : shadowLists)
 			objectPushes += static_cast<uint32_t>(list.size());
 		for (uint32_t i = 0; i < pointLightCount; ++i)
@@ -1110,6 +1697,11 @@ namespace Fish {
 		diag.BeginFrame(m_FrameNumber);
 		FrameCounters& counters = diag.Counters();
 		counters.inputItems = items.size();
+		// GPU 剔除结果:滞后 k_MaxFramesInFlight 帧读回;前两帧还没有值,按 0=没测 记。
+		if (m_CullStatsValid) {
+			counters.cullVisible = m_CullVisible;
+			counters.cullCulled = m_CullCulled;
+		}
 
 		vk::raii::CommandBuffer& commandBuffer = frame.commandBuffer();
 		commandBuffer.reset();
@@ -1406,6 +1998,107 @@ namespace Fish {
 			}
 		}
 
+		// ---- GPU-driven 剔除 + finalize:在主 pass 之前写可见列表和间接命令 ----
+		if (m_StaticGpuDataUploaded && !items.empty()) {
+			GpuDrivenFrame& gpuFrame = m_GpuDrivenFrames[frameSlot];
+			const uint32_t meshCount = static_cast<uint32_t>(m_Meshes.size());
+			const uint32_t instanceCount = static_cast<uint32_t>(items.size());
+			const vk::DeviceSize meshCountsBytes =
+				static_cast<vk::DeviceSize>(meshCount) * sizeof(uint32_t);
+			const vk::DeviceSize visibleIdsBytes =
+				static_cast<vk::DeviceSize>(instanceCount) * sizeof(uint32_t);
+			const vk::DeviceSize commandBytes =
+				static_cast<vk::DeviceSize>(meshCount) * sizeof(vk::DrawIndexedIndirectCommand);
+
+			auto cullShader = std::dynamic_pointer_cast<VulkanShader>(m_CullShader);
+			auto finalizeShader = std::dynamic_pointer_cast<VulkanShader>(m_FinalizeShader);
+			FS_CORE_ASSERT(cullShader && cullShader->isCompute(), "cull shader 不是 compute 模块");
+			FS_CORE_ASSERT(finalizeShader && finalizeShader->isCompute(),
+				"finalize shader 不是 compute 模块");
+
+			vk::raii::Pipeline& cullPipeline = m_PipelineCache->GetOrCreateCompute(
+				cullShader->module(), cullShader->computeEntry());
+			vk::raii::Pipeline& finalizePipeline = m_PipelineCache->GetOrCreateCompute(
+				finalizeShader->module(), finalizeShader->computeEntry());
+
+			// 1) 计数清零(TRANSFER_WRITE),等它对 cull 的原子读写可见。
+			commandBuffer.fillBuffer(*gpuFrame.meshCounts.getHandle(), 0, meshCountsBytes, 0);
+			bufferBarrier(commandBuffer, *gpuFrame.meshCounts.getHandle(),
+				vk::PipelineStageFlagBits::eTransfer,
+				vk::AccessFlags(vk::AccessFlagBits::eTransferWrite),
+				vk::PipelineStageFlagBits::eComputeShader,
+				vk::AccessFlags(vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite),
+				0, meshCountsBytes);
+
+			// set 3 的 binding 7 被 AsDynamic 转成了 dynamic UBO,绑定时传一个 0 偏移。
+			const uint32_t dynamicOffsets[1] = { 0 };
+			commandBuffer.bindPipeline(vk::PipelineBindPoint::eCompute, *cullPipeline);
+			counters.pipelineBinds++;
+			commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eCompute,
+				m_PipelineCache->layout(), k_GpuDrivenSet, *gpuFrame.descriptorSet, dynamicOffsets);
+			counters.descriptorSetBinds++;
+
+			// 2) cull:一线程一实例。
+			const uint32_t cullGroups =
+				(instanceCount + k_CullThreadsPerGroup - 1) / k_CullThreadsPerGroup;
+			commandBuffer.dispatch(cullGroups, 1, 1);
+
+			// cull 的原子写 meshCounts -> finalize 的读。
+			bufferBarrier(commandBuffer, *gpuFrame.meshCounts.getHandle(),
+				vk::PipelineStageFlagBits::eComputeShader,
+				vk::AccessFlags(vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite),
+				vk::PipelineStageFlagBits::eComputeShader,
+				vk::AccessFlags(vk::AccessFlagBits::eShaderRead),
+				0, meshCountsBytes);
+
+			// 3) finalize:一线程一 mesh。同一描述符集在 compute bind point 上仍有效。
+			commandBuffer.bindPipeline(vk::PipelineBindPoint::eCompute, *finalizePipeline);
+			counters.pipelineBinds++;
+			const uint32_t finalizeGroups =
+				(meshCount + k_CullThreadsPerGroup - 1) / k_CullThreadsPerGroup;
+			commandBuffer.dispatch(finalizeGroups, 1, 1);
+
+			// finalize 写 commands -> drawIndexedIndirect 的 INDIRECT_COMMAND_READ。
+			bufferBarrier(commandBuffer, *gpuFrame.commands.getHandle(),
+				vk::PipelineStageFlagBits::eComputeShader,
+				vk::AccessFlags(vk::AccessFlagBits::eShaderWrite),
+				vk::PipelineStageFlagBits::eDrawIndirect,
+				vk::AccessFlags(vk::AccessFlagBits::eIndirectCommandRead),
+				0, commandBytes);
+			// cull 写 visibleIds -> 主 pass VS 读。
+			bufferBarrier(commandBuffer, *gpuFrame.visibleIds.getHandle(),
+				vk::PipelineStageFlagBits::eComputeShader,
+				vk::AccessFlags(vk::AccessFlagBits::eShaderWrite),
+				vk::PipelineStageFlagBits::eVertexShader,
+				vk::AccessFlags(vk::AccessFlagBits::eShaderRead),
+				0, visibleIdsBytes);
+
+			// 异步回读:把 cull 写的 meshCounts 和 finalize 写的 commands 拷到本槽的
+			// host 可见内存(布局:meshCounts 在前,commands 在后)。跟着本帧提交走、
+			// 被同一把 fence 兜住,不额外等 GPU。
+			if (diag.Active()) {
+				bufferBarrier(commandBuffer, *gpuFrame.meshCounts.getHandle(),
+					vk::PipelineStageFlagBits::eComputeShader,
+					vk::AccessFlags(vk::AccessFlagBits::eShaderWrite),
+					vk::PipelineStageFlagBits::eTransfer,
+					vk::AccessFlags(vk::AccessFlagBits::eTransferRead),
+					0, meshCountsBytes);
+				bufferBarrier(commandBuffer, *gpuFrame.commands.getHandle(),
+					vk::PipelineStageFlagBits::eComputeShader,
+					vk::AccessFlags(vk::AccessFlagBits::eShaderWrite),
+					vk::PipelineStageFlagBits::eTransfer,
+					vk::AccessFlags(vk::AccessFlagBits::eTransferRead),
+					0, commandBytes);
+				commandBuffer.copyBuffer(*gpuFrame.meshCounts.getHandle(),
+					*gpuFrame.readback.getHandle(),
+					vk::BufferCopy{ .srcOffset = 0, .dstOffset = 0, .size = meshCountsBytes });
+				commandBuffer.copyBuffer(*gpuFrame.commands.getHandle(),
+					*gpuFrame.readback.getHandle(),
+					vk::BufferCopy{ .srcOffset = 0, .dstOffset = meshCountsBytes, .size = commandBytes });
+				gpuFrame.lastRecordedFrame = m_FrameNumber;
+			}
+		}
+
 		// 主 pass 现在写 16F 离屏图;交换链留给最后的 fxaa pass。
 		Image& postHdr = m_PostImages[frameSlot];
 		Image& postLdr = m_PostLdrImages[frameSlot];
@@ -1483,71 +2176,54 @@ namespace Fish {
 
 		// 主相机、光照、级联 VP 都在 set 2 的 UBO 里;主 pass 不再推 push constant。
 
-		vk::Pipeline boundPipeline = nullptr;
-		bool         meshBuffersBound = false;
-
-		for (const Instance& instance : items) {
-			auto shader = std::dynamic_pointer_cast<VulkanShader>(instance.shader);
+		// 主 pass:所有静态实例按 mesh 聚成 53 条间接命令,一次 multiDrawIndirect 画完。
+		// 实例数据由 set 3 的 StructuredBuffer 提供;可见列表和命令由本帧的 compute pass 写。
+		if (m_StaticGpuDataUploaded && !items.empty()) {
+			GpuDrivenFrame& gpuFrame = m_GpuDrivenFrames[frameSlot];
+			auto shader = std::dynamic_pointer_cast<VulkanShader>(items.front().shader);
 			FS_CORE_ASSERT(shader, "Instance.shader 不是 Vulkan 的");
-			if (!shader) {
-				counters.skippedInvalidMesh++;
-				continue;
-			}
+			if (shader) {
+				for (const Instance& instance : items)
+					FS_CORE_ASSERT(instance.shader == items.front().shader,
+						"间接绘制要求所有实例共用同一个材质 shader");
 
-			if (instance.meshId >= m_Meshes.size()) {
-				counters.skippedInvalidMesh++;
-				FS_CORE_ASSERT(false, "Instance.meshId 超出 mesh 表");
-				continue;
-			}
-			const Mesh& mesh = m_Meshes[instance.meshId];
-
-			PipelineDesc desc{
-				.vertexModule   = shader->module(),
-				.fragmentModule = shader->module(),
-				.vertexEntry    = shader->vertexEntry(),
-				.fragmentEntry  = shader->fragmentEntry(),
-				.vertexStride   = k_MeshVertexStride,
-				.colorFormat    = vk::Format::eR16G16B16A16Sfloat,
-				.depthFormat    = m_SwapChain.GetDepthFormat()
-			};
-			vk::raii::Pipeline& pipeline = m_PipelineCache->GetOrCreate(desc, shader->vertexInput());
-			if (*pipeline != boundPipeline) {
+				PipelineDesc desc{
+					.vertexModule   = shader->module(),
+					.fragmentModule = shader->module(),
+					.vertexEntry    = shader->vertexEntry(),
+					.fragmentEntry  = shader->fragmentEntry(),
+					.vertexStride   = k_MeshVertexStride,
+					.colorFormat    = vk::Format::eR16G16B16A16Sfloat,
+					.depthFormat    = m_SwapChain.GetDepthFormat()
+				};
+				vk::raii::Pipeline& pipeline = m_PipelineCache->GetOrCreate(desc, shader->vertexInput());
 				commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline);
-				boundPipeline = *pipeline;
 				counters.pipelineBinds++;
 				if (counters.pipelineBinds > 1)
 					counters.pipelineSwitches++;
-			}
 
-			const uint32_t dynamicOffset = frame.PushObjectUbo(instance.transform, instance.color,
-				instance.textureSlot, instance.samplerSlot,
-				instance.normalmap_slot, instance.normalmapSamplerSlot,
-				instance.roughness, instance.metallic, instance.emissive);
-			commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
-				m_PipelineCache->layout(), k_ObjectUboSet, *frame.descriptorSet(), dynamicOffset);
-			counters.descriptorSetBinds++;
+				const uint32_t dynamicOffsets[1] = { 0 };
+				commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
+					m_PipelineCache->layout(), k_GpuDrivenSet, *gpuFrame.descriptorSet, dynamicOffsets);
+				counters.descriptorSetBinds++;
 
-			// 所有 mesh 共用一份顶点/索引缓冲,这里只绑一次。
-			if (!meshBuffersBound) {
+				// 所有 mesh 共用一份顶点/索引缓冲,这里只绑一次。
 				commandBuffer.bindVertexBuffers(0, *m_MeshVertexBuffer.getHandle(), { 0 });
 				commandBuffer.bindIndexBuffer(*m_MeshIndexBuffer.getHandle(), 0,
 					vk::IndexType::eUint32);
-				meshBuffersBound = true;
-			}
 
-			CoveragePoints::RenderMeshPath.Hit();
-			if (mesh.indexCount > 0) {
-				commandBuffer.drawIndexed(mesh.indexCount, 1, mesh.firstIndex,
-					static_cast<int32_t>(mesh.firstVertex), 0);
-				counters.indexedDraws++;
+				const uint32_t meshCount = static_cast<uint32_t>(m_Meshes.size());
+				commandBuffer.drawIndexedIndirect(*gpuFrame.commands.getHandle(), 0,
+					meshCount, static_cast<uint32_t>(sizeof(vk::DrawIndexedIndirectCommand)));
+				counters.mainDraws += meshCount;
+				// GPU 回读的真实可见数(滞后 k_MaxFramesInFlight 帧);前两帧没有值,记 0=没测。
+				// 提交上限(10,016)看 input_items 列。
+				counters.mainInstances = m_CullStatsValid ? m_CullVisible : 0;
+				counters.drawnMain += meshCount;
+				counters.indexedDraws += meshCount;
+				CoveragePoints::RenderMeshPath.Hit();
 				CoveragePoints::RenderIndexed.Hit();
 			}
-			else {
-				commandBuffer.draw(mesh.vertexCount, 1, mesh.firstVertex, 0);
-				counters.nonIndexedDraws++;
-				CoveragePoints::RenderNonIndexed.Hit();
-			}
-			counters.drawnMain++;
 		}
 
 		// 批在 per-item 之后画。两条路并存,顺序是定死的:批里的东西盖在上面。
@@ -1930,6 +2606,15 @@ namespace Fish {
 		}
 		else if (presentResult != vk::Result::eSuccess) {
 			throw std::runtime_error("failed to present swap chain image");
+		}
+
+		// 诊断回读:只在指定帧做一次,会在 EndFrame 前把 counters.mainInstances
+		// 换成 GPU 实际可见数。
+		if (diag.Active() && m_CullReadbackAtFrame != 0 && !m_CullReadbackDone &&
+			m_FrameNumber == m_CullReadbackAtFrame && m_StaticGpuDataUploaded) {
+			m_CullReadbackDone = true;
+			m_DeviceContext->device.waitIdle();
+			ValidateCullReadback(frameSlot);
 		}
 
 		// EndFrame 必须在 present 之后:RenderDoc 的 .rdc 要包含 present 这一步。

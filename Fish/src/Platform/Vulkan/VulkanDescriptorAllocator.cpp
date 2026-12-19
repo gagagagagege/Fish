@@ -11,10 +11,9 @@ namespace Fish {
 
 		vk::DescriptorType AsDynamic(vk::DescriptorType type)
 		{
+			// 只有 UBO 走动态偏移(逐物体上传)。SSBO 是固定绑定,保持 eStorageBuffer。
 			if (type == vk::DescriptorType::eUniformBuffer)
 				return vk::DescriptorType::eUniformBufferDynamic;
-			if (type == vk::DescriptorType::eStorageBuffer)
-				return vk::DescriptorType::eStorageBufferDynamic;
 			return type;
 		}
 
@@ -217,7 +216,9 @@ namespace Fish {
 	{
 		std::vector<vk::DescriptorPoolSize> poolSizes;
 		for (const ReflectedDescriptorBindings::Binding& binding : m_bindings) {
-			if (binding.set != set)
+			// 池按 PoolIndex 分家:同池的 set(0/2/3)都要把额度算进去,
+			// 不能只算第一次分配的那个 set。
+			if (PoolIndex(binding.set) != PoolIndex(set))
 				continue;
 
 			const vk::DescriptorType type = AsDynamic(binding.type);
@@ -293,6 +294,18 @@ namespace Fish {
 			.dstBinding = binding,
 			.descriptorCount = 1,
 			.descriptorType = vk::DescriptorType::eUniformBufferDynamic,
+			.pBufferInfo = &info };
+		m_context->device.updateDescriptorSets(write, nullptr);
+	}
+
+	void DescriptorAllocator::writeStorageBuffer(vk::raii::DescriptorSet& set, uint32_t binding,
+		const vk::DescriptorBufferInfo& info) const
+	{
+		vk::WriteDescriptorSet write{
+			.dstSet = *set,
+			.dstBinding = binding,
+			.descriptorCount = 1,
+			.descriptorType = vk::DescriptorType::eStorageBuffer,
 			.pBufferInfo = &info };
 		m_context->device.updateDescriptorSets(write, nullptr);
 	}
