@@ -107,9 +107,6 @@ namespace Fish {
 	};
 	static_assert(sizeof(PostPushConstants) == 16, "PostPushConstants 不是 16 字节");
 
-	// 环形缓冲的起始容量
-	inline constexpr uint32_t k_InitialObjectsPerFrame = 128;
-
 	class FrameData
 	{
 	public:
@@ -118,21 +115,16 @@ namespace Fish {
 		~FrameData() = default;
 
 		vk::raii::CommandBuffer& commandBuffer() { return m_commandBuffer; }
-		vk::raii::DescriptorSet& descriptorSet() { return m_descriptorSet; }
 		vk::raii::DescriptorSet& shadowUboSet() { return m_shadowUboSet; }
 		vk::raii::Semaphore&     presentCompleteSemaphore() { return m_presentCompleteSemaphore; }
 		vk::raii::Fence&         inFlightFence() { return m_inFlightFence; }
 
-		// 只分配 set 0(逐物体 UBO)和 set 2(主相机 + 级联 UBO)。贴图那张表
-		// 只有一份,归 VulkanRendererAPI —— 它和帧槽无关。
+		// 只分配 set 2(主相机 + 级联 UBO)。贴图那张表只有一份,归 VulkanRendererAPI
+		// —— 它和帧槽无关。set 3 由 VulkanRendererAPI 按帧槽分配。
 		void EnsureDescriptorSet(DescriptorAllocator& descriptorAllocator);
 
 		// 每帧拟合完级联之后调。两个 buffer 是 host-visible + coherent。
 		void UpdateShadowUbos(const MainCameraUbo& mainCamera, const LightCascadeUbo& lightCascade);
-
-		void EnsureUboCapacity(DescriptorAllocator& descriptorAllocator, uint32_t objectCount);
-
-		void ResetObjects() { m_objectCount = 0; }
 
 		// GPU timestamp:每槽两个查询(帧首 / 帧尾)。设备或队列族不支持时池是空句柄,
 		// 调用方看 HasTimestamps() 决定要不要录 writeTimestamp。
@@ -150,25 +142,14 @@ namespace Fish {
 		bool StatisticsPending() const { return m_statisticsPending; }
 		void SetStatisticsPending(bool pending) { m_statisticsPending = pending; }
 
-		uint32_t PushObjectUbo(const glm::mat4& model, const glm::vec4& color,
-			uint32_t texId, uint32_t samplerId,
-			uint32_t normalTexId, uint32_t normalSamplerId,
-			float roughness, float metallic,
-			const glm::vec3& emissive = glm::vec3(0.0f));
-
-
 		FrameData(const FrameData&) = delete;
 		FrameData& operator=(const FrameData&) = delete;
 		FrameData(FrameData&&) = default;
 		FrameData& operator=(FrameData&&) = default;
 
 	private:
-		void CreateUbo(uint32_t capacity);
-
-		Buffer                  m_uniformBuffer;
 		Buffer                  m_mainCameraUbo;
 		Buffer                  m_lightCascadeUbo;
-		vk::raii::DescriptorSet m_descriptorSet = nullptr;
 		vk::raii::DescriptorSet m_shadowUboSet = nullptr;
 		void*                   m_mainCameraMapped = nullptr;
 		void*                   m_lightCascadeMapped = nullptr;
@@ -181,13 +162,6 @@ namespace Fish {
 		vk::raii::QueryPool     m_statisticsQueryPool = nullptr;
 		bool                    m_statisticsPending = false;
 
-		VulkanContext* m_context = nullptr;
-
-		// 整个环形缓冲在创建时映射一次
-		void*    m_uboMappedBase = nullptr;
-		uint32_t m_uboStride = 0;      // 对齐后的每物体跨度
-		uint32_t m_uboCapacity = 0;    // 能装几个物体
-		uint32_t m_objectCount = 0;    // 本帧写到第几个
 	};
 
 	class Frames
@@ -204,8 +178,6 @@ namespace Fish {
 		void advance() { m_current = (m_current + 1) % static_cast<uint32_t>(m_frames.size()); }
 
 		void EnsureDescriptorSets(DescriptorAllocator& descriptorAllocator);
-
-		void EnsureUboCapacities(DescriptorAllocator& descriptorAllocator, uint32_t objectCount);
 
 	private:
 		std::vector<FrameData> m_frames;

@@ -21,3 +21,5 @@ imgui.ini
 Tools/_downloads/
 Tools/tracy/
 Tools/renderdoc/
+Tools/nsight-graphics/
+Tools/nsight-systems/

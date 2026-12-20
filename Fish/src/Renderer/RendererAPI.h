@@ -28,11 +28,10 @@ namespace Fish {
 	// 每个点光 cube 阴影的 6 个面。
 	inline constexpr uint32_t k_PointShadowFaceCount = 6;
 
-	// 点光 cube 阴影每帧的 CPU 侧数据:每盏 6 个面 VP + 该灯的投影实例列表。
+	// 点光 cube 阴影每帧的 CPU 侧数据:每盏 6 个面 VP。剔除在 GPU 上做。
 	struct PointShadowFrameData
 	{
 		std::array<std::array<glm::mat4, k_PointShadowFaceCount>, k_MaxPointLights> faceVPs{};
-		std::array<std::vector<uint32_t>, k_MaxPointLights> casterLists;
 	};
 
 	// AddCamera 返回的下标,也是 cameraVPs 的下标。
@@ -104,20 +103,9 @@ namespace Fish {
 		std::array<ShadowCascadeCamera, 3> FitShadowCascades(
 			const Camera& mainCamera, const glm::vec3& lightDirection, const glm::vec4& splits) const;
 
-		// 每个投影实例的 AABB 对三档光锥，输出三份实例下标列表。
-		// 下标指向构建表(InstanceTable())。
-		void CullShadowCasters(
-			const std::array<ShadowCascadeCamera, 3>& cascades,
-			std::array<std::vector<uint32_t>, 3>& outLists) const;
-
 		// 点光 cube 的 6 个面 VP(90° 透视,near=0.1,far=radius,GL cube 朝向约定)。
 		void FitPointLightFaces(const PointLight& light,
 			std::array<glm::mat4, k_PointShadowFaceCount>& outFaces) const;
-
-		// 每盏点光按球-AABB 剔除投影实例。下标指向构建表。
-		void CullPointShadowCasters(
-			const std::vector<PointLight>& pointLights,
-			std::array<std::vector<uint32_t>, k_MaxPointLights>& outLists) const;
 
 		// 一帧的全部:acquire -> 录 -> submit -> present。Clear() 没有单独的调用 ——
 		// 动态渲染下清屏是 beginRendering 的 clearValue,用 SetClearColor 的值。
@@ -131,7 +119,7 @@ namespace Fish {
 		//
 		// light 是全局方向光,跨帧保留;它不是 Instance 的属性,所以走参数而不是塞进 items。
 		//
-		// shadowCascades / shadowLists 是每帧拟合和剔除的结果，后端据此录三个阴影 pass。
+		// shadowCascades 是每帧拟合的结果，后端据此在 GPU 上剔除并录阴影 pass。
 		//
 		// 非纯虚是为了待删的 OpenGLRendererAPI 还能实例化。
 		virtual void DrawFrame(const std::vector<Instance>& items, const Light& light,
@@ -139,7 +127,6 @@ namespace Fish {
 			const std::vector<glm::vec3>& cameraPositions,
 			const std::array<CameraId, k_RenderPassCount>& passCameras,
 			const std::array<ShadowCascadeCamera, 3>& shadowCascades,
-			const std::array<std::vector<uint32_t>, 3>& shadowLists,
 			float exposure,
 			const std::vector<PointLight>& pointLights,
 			const PointShadowFrameData& pointShadow)
@@ -150,7 +137,6 @@ namespace Fish {
 			(void)cameraPositions;
 			(void)passCameras;
 			(void)shadowCascades;
-			(void)shadowLists;
 			(void)exposure;
 			(void)pointLights;
 			(void)pointShadow;

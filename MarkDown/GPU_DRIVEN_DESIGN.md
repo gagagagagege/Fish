@@ -17,7 +17,7 @@
 
 **不做（这一轮）：**
 
-- 阴影 pass 的 GPU 剔除（继续 CPU `CullShadowCasters` + 逐实例 UBO）。
+- 阴影 pass 的 GPU 剔除（继续 CPU `CullShadowCasters` + 逐实例 UBO）。**2026-12-20 已补做，见 Block 5。**
 - HZB、两阶段遮挡。
 - 动态实例（增删、移动）。
 - indirect dispatch。
@@ -319,3 +319,33 @@ struct MeshCullInfo
   - Debug 5 个视角回读与 12-17 同步校验完全一致,全部 `command_count_mismatches=0`,验证层 0:默认 3,516;`(-220,30,-220,135,-15)` 9,952;`(40,26,44,180,15)` 1,129;`(40,4,44,0,-10)` 3,541;仰望 `(0,100,0,0,80)` 0。
   - Debug 默认相机 `screenshot_frame90.bmp` 与 12-17 Block 2/3 截图 MD5 一致(`214c4e2b8d446e7612a32c72690ba1f7`)。
   - Release 25 秒 ×3(`20261219-023757-aabf` / `20261219-023823-3742` / `20261219-023848-5f07`):`wall` 4.602ms、`record` 2.172ms、`gpuTotal` 4.566ms、CPU 忙碌 48.0%,hitch 0,验证层 0;稳态每行 `main_instances=3516`、`cull_visible=3516`、`cull_culled=6500`、`barriers=31`、`main_draws=53`、`input_items=10016`。数值落在 Block 3 三次运行自身的波动范围内(见 `baseline/BASELINE.md`)。
+
+### Block 5：阴影 pass GPU-driven（2026-12-20）
+
+> 范围一节里"不做"的"阴影 pass 的 GPU 剔除"在这一天补做。点光改为**按面**剔除：
+> 27 个 view = 3 级联 + 4 灯 × 6 面，全部走 6 平面 AABB 测试。
+
+- 数据组织（每帧槽 ×2，`GpuShadowDrivenFrame`，按最大 27 view 分配）：
+  - `meshCounts` 5,724B（27×53×4）、`visibleIds` 1,081,728B（27×10,016×4）、`commands` 28,620B（27×53×20）、`frameUbo` 2,704B、`readback` 34,344B；静态缓冲（`instances`/`bounds`/`instanceMesh`/`meshCullInfo`）和主 pass 共享。
+  - `bounds.min.w` 存 `castsShadow ? 1 : 0`（原恒 0 未用），阴影剔除据此过滤；地面等不投影实例不再进阴影列表。
+  - set 3 同一布局分配**两个描述符集**：主 set（binding 4~7 指向主 per-frame）和阴影 set（binding 4~7 指向阴影 per-frame，binding 0~3 同一份静态缓冲）；binding 号含义不变。
+- shader：
+  - `cull.slang` / `finalize.slang` 带 view 维：`GpuFrameCullUbo` 扩成 `views[28]`（27 阴影 + 1 主）2704B，`views[0..26]` = 3 级联 `GetFrustumPlanes()` + 24 个 `pointFaceVP` 现提平面；`castersOnly` 阴影=1、主 pass=0。
+  - 二维 dispatch：cull `(157, viewCount, 1)`（x=实例组，y=view），finalize `(1, viewCount, 1)`；主 pass `viewCount=1`，结果与 Block 3 逐字节一致。
+  - `shadow.slang` VS 改为 `visibleIds[SV_InstanceID + SV_StartInstanceLocation] → instances[id].model`（只读 192B `InstanceData` 的 `model`），set 0 `ObjectUbo` 绑定删除；VP 仍由 push constant `matrixIndex` 从 set 2 选。
+  - 一个 view 一个 `drawIndexedIndirect(commands, view×meshCount×20, meshCount, 20)`，级联 `ShadowPass0/1/2`、点光面 label `PointShadow_Lx_Fy`。
+- 命令流顺序：阴影 GPU-driven 段（fill→cull→finalize→屏障→异步回读 copy）→ 27 个阴影 pass → 主 pass GPU-driven 段 → 主 pass → 后处理。两段 compute 分开，各自 4 道屏障（+诊断回读 2 道）。
+- 清理：删 `RendererAPI::CullShadowCasters` / `CullPointShadowCasters`、`PointShadowFrameData::casterLists`、`FrameData` 的 set 0 逐物体 UBO 环（`PushObjectUbo`/`EnsureUboCapacity`/`ResetObjects`）。
+- 诊断（每 view 收集）：
+  - 异步回读（滞后 2 帧）`shadow_cull_views.txt`（每 view 可见数 + caster 总数、visible_pairs/culled_pairs/command_count_mismatches）；`frames.csv` 新列 `shadow_views` / `shadow_cull_visible` / `shadow_cull_culled`；Tracy `Draw/ShadowViews` 等。
+  - `FS_CULL_READBACK_FRAME` 同步校验扩展：`ValidateShadowCullReadback` 逐 view 逐 mesh 比对 GPU 命令与 CPU 参考（同一组平面 + `castsShadow` 过滤 + visibleIds 合法性/唯一性）。
+  - `drawn_shadow` 口径改为阴影间接命令数（`shadow_views × meshCount`）；Debug 默认 27×53=1,431，`descriptor_binds` 23,010 → 10。
+- 分 pass GPU 时间戳：`FrameData` 查询池 2→5 个，列 `gpu_shadow_ns` / `gpu_main_compute_ns` / `gpu_main_pass_ns` / `gpu_post_ns`（帧首、阴影段结束、主 compute 结束、主 pass 结束、帧尾）。
+
+验收（2026-12-20，Debug/Render Release 同硬件同场景）：
+
+- Debug 验证层 0 error；默认相机 `screenshot_frame90.bmp` MD5 与 Block 2/3/4 一致（`214c4e2b8d446e7612a32c72690ba1f7`）。
+- 5 个视角（默认 + 4 个 `FS_ARENA_POSE`）回读：主 pass 结果不变（3516 / 9952 / 1129 / 3541 / 0），阴影 27 view 全部 `mismatches=0, invalidIds=0, duplicates=0`；默认视角可见实例-view 对 17,628 / 270,297（剔除 252,669），`command_count_mismatches=0`。
+- 边界：resize 1600×900→1384×761、最小化/还原、`WM_CLOSE` exit=0，验证层 0，内存 `currentBytes=0 / pendingDestroyBytes=0`，descriptorPool 7/129。
+- Release 25s ×3（`20261220-032447-cdda` / `20261220-032512-93fa` / `20261220-032537-3b5e`）：`record` p50 **0.105 ms**（改前 2.172 ms，-95%）、CPU 忙碌 **3.2%**（48.0%）、`gpu_total` 4.468 ms（4.566）、`gpu_shadow` 3.641 ms（改前 3.704 ms）、`gpu_main_pass` 0.725 ms（不变）、`gpu_post` 0.089 ms、`barriers` 37、hitch 0、验证层 0。
+- 结论：CPU 录制是这次的主要收益；GPU 侧阴影仍占约 3.6 ms（3 级联可见实例 15,628 个 + 点光面 2,000 个，顶点处理量约主 pass 的 4.5 倍），是下一步阴影/HZB 优化的对象。

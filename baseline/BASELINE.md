@@ -238,3 +238,29 @@ powershell.exe -ExecutionPolicy Bypass -File tools/close_window.ps1
 - 12-19 三次的数值与 Block 3 第三次运行 `20261217-081228-d557`（wall 4.593 / record 2.158 / gpu 4.552 / busy 47.7%）几乎一致；Block 3 三次自身就跨了约 4.26↔4.59 ms 两档，因此回读增加的 2 条 barrier + 2 条 copy 在同日波动内看不出来，不构成可测退化。
 - 稳态每行：`main_instances=3516`、`cull_visible=3516`、`cull_culled=6500`、`main_draws=53`、`input_items=10016`；前两帧三列为 0。
 - Debug 5 视角回读 + `cull_meshes.txt` 与 12-17 同步校验数字全部一致（3,516 / 9,952 / 1,129 / 3,541 / 0），`command_instance_sum == visible`、`command_count_mismatches=0`，验证层 0；默认相机 `screenshot_frame90.bmp` 与 12-17 截图 MD5 一致。
+
+# 阴影 GPU-driven 后（2026-12-20，Release，同场景同硬件）
+
+> 阴影 pass 改为 27 个 view 的 GPU 剔除 + 间接绘制（点光按面），并接入分 pass GPU 时间戳。
+> 改前基线（加时间戳、代码未改）3 次 25 秒：`20261220-031923-bf9d`、`20261220-031948-e9d4`、`20261220-032014-0670`；
+> 改后 3 次：`20261220-032447-cdda`、`20261220-032512-93fa`、`20261220-032537-3b5e`。
+
+| 指标（p50） | 改前 3 次中位数 | 改后 3 次中位数 | 改后范围 |
+|---|---|---|---|
+| 帧时 `wallInterval` | 4.619 ms | 4.486 ms | 4.465–4.511 |
+| CPU 录制 `record` | 2.196 ms | **0.105 ms** | 0.104–0.110 |
+| GPU `gpuTotal` | 4.585 ms | 4.468 ms | 4.439–4.495 |
+| ├ 阴影段 `gpu_shadow` | 3.753 ms | 3.641 ms | 3.612–3.665 |
+| ├ 主 pass 剔除 `gpu_main_compute` | 0.011 ms | 0.011 ms | 0.011 |
+| ├ 主 pass `gpu_main_pass` | 0.726 ms | 0.725 ms | 0.725–0.729 |
+| └ 后处理 `gpu_post` | 0.092 ms | 0.089 ms | 0.088–0.089 |
+| CPU 忙碌占比 | 48.5% | **3.2%** | 3.2–3.3% |
+| `drawn_shadow` | 23,002 | 1,431（27×53 间接命令） | 1,431 |
+| `descriptor_binds` | 23,010 | 10 | 10 |
+| `barriers` | 31 | 37 | 37 |
+| hitches / 验证层消息 | 0 / 0 | 0 / 0 | 0 / 0 |
+
+- 主要收益在 CPU 录制：阴影 23,002 次逐实例 push+bind+draw 变成 2 个 dispatch + 27 次 `drawIndexedIndirect`，`record` 降 95%。
+- GPU 侧阴影仍约 3.6 ms：3 级联可见实例 15,628 + 点光面 2,000（按面剔除后实例-view 对 17,628 / 270,297），顶点量约为主 pass 的 4.5 倍，是下一步阴影/HZB 优化的对象；`gpu_shadow` 比改前低约 0.11 ms（点光按面剔除减少了面内实例）。
+- 诊断每 view 可见数见改后各 run 的 `shadow_cull_views.txt`（默认视角 cascade0/1/2 = 276 / 5,359 / 9,993，点光 24 面合计 2,000）。
+- 分 pass 时间戳边界用 `vkCmdWriteTimestamp(BottomOfPipe)`：帧首、阴影段结束、主 pass 剔除 compute 结束、主 pass 结束、帧尾。

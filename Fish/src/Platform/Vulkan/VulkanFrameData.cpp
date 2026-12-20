@@ -4,31 +4,12 @@
 #include "VulkanCommandPool.h"
 #include "VulkanDescriptorAllocator.h"
 
-#include "glm/gtc/matrix_inverse.hpp"
-
-#include <algorithm>
 #include <cstring>
 #include <utility>
 
 namespace Fish {
-	namespace {
-		uint32_t AlignUp(uint32_t value, uint32_t alignment)
-		{
-			return (value + alignment - 1) / alignment * alignment;
-		}
-	}
-
 	FrameData::FrameData(VulkanContext* context, CommandPool& commandPool)
-		: m_context(context)
 	{
-		// dynamic offset 必须是这个值的倍数,否则验证层报
-		// VUID-vkCmdBindDescriptorSets-pDynamicOffsets-01779
-		const uint32_t alignment = static_cast<uint32_t>(
-			context->physicalDevice.getProperties().limits.minUniformBufferOffsetAlignment);
-		m_uboStride = AlignUp(static_cast<uint32_t>(sizeof(ObjectUbo)), alignment);
-
-		CreateUbo(k_InitialObjectsPerFrame);
-
 		m_mainCameraUbo = Buffer(sizeof(MainCameraUbo), vk::BufferUsageFlagBits::eUniformBuffer,
 			vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
 			context);
@@ -60,7 +41,7 @@ namespace Fish {
 				m_timestampValidBits = validBits;
 				vk::QueryPoolCreateInfo queryInfo{
 					.queryType  = vk::QueryType::eTimestamp,
-					.queryCount = 2 };
+					.queryCount = 5 };
 				m_timestampQueryPool = vk::raii::QueryPool(context->device, queryInfo);
 			}
 		}
@@ -80,27 +61,8 @@ namespace Fish {
 		}
 	}
 
-	void FrameData::CreateUbo(uint32_t capacity)
-	{
-		m_uniformBuffer = Buffer(static_cast<vk::DeviceSize>(m_uboStride) * capacity,
-			vk::BufferUsageFlagBits::eUniformBuffer,
-			vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
-			m_context);
-
-		m_uboMappedBase = m_uniformBuffer.map(0, m_uniformBuffer.getSize());
-		m_uboCapacity = capacity;
-	}
-
 	void FrameData::EnsureDescriptorSet(DescriptorAllocator& descriptorAllocator)
 	{
-		if (*m_descriptorSet == nullptr) {
-			m_descriptorSet = descriptorAllocator.allocateSet(k_ObjectUboSet);
-
-			descriptorAllocator.writeUniformBuffer(m_descriptorSet, k_ObjectUboBinding,
-				vk::DescriptorBufferInfo{ .buffer = m_uniformBuffer.getHandle(), .offset = 0,
-					.range = sizeof(ObjectUbo) });
-		}
-
 		if (*m_shadowUboSet == nullptr) {
 			m_shadowUboSet = descriptorAllocator.allocateSet(k_ShadowUboSet);
 
@@ -119,39 +81,6 @@ namespace Fish {
 		memcpy(m_lightCascadeMapped, &lightCascade, sizeof(lightCascade));
 	}
 
-	void FrameData::EnsureUboCapacity(DescriptorAllocator& descriptorAllocator, uint32_t objectCount)
-	{
-		if (objectCount <= m_uboCapacity)
-			return;
-
-		CreateUbo(std::max(objectCount, m_uboCapacity * 2));
-
-		if (*m_descriptorSet != nullptr) {
-			descriptorAllocator.writeUniformBuffer(m_descriptorSet, k_ObjectUboBinding,
-				vk::DescriptorBufferInfo{ .buffer = m_uniformBuffer.getHandle(), .offset = 0,
-					.range = sizeof(ObjectUbo) });
-		}
-	}
-
-	uint32_t FrameData::PushObjectUbo(const glm::mat4& model, const glm::vec4& color,
-		uint32_t texId, uint32_t samplerId,
-		uint32_t normalTexId, uint32_t normalSamplerId,
-		float roughness, float metallic,
-		const glm::vec3& emissive)
-	{
-		// 法线矩阵每物体每帧算一次。mat4 只是容器,shader 只用左上 3×3。
-		const glm::mat4 normalMatrix = glm::mat4(glm::inverseTranspose(glm::mat3(model)));
-		const ObjectUbo data{ .model = model, .color = color, .texId = texId,
-			.samplerId = samplerId, .normalTexId = normalTexId,
-			.normalSamplerId = normalSamplerId,
-			.roughness = roughness, .metallic = metallic,
-			.normalMatrix = normalMatrix, .emissive = emissive };
-		memcpy(static_cast<char*>(m_uboMappedBase) + m_objectCount * m_uboStride,
-			&data, sizeof(data));
-
-		return m_objectCount++ * m_uboStride;
-	}
-
 	Frames::Frames(uint32_t frameCount, VulkanContext* context, CommandPool& commandPool)
 	{
 		// reserve 掉,避免扩容时移动已有元素
@@ -168,10 +97,4 @@ namespace Fish {
 		}
 	}
 
-	void Frames::EnsureUboCapacities(DescriptorAllocator& descriptorAllocator, uint32_t objectCount)
-	{
-		for (FrameData& frame : m_frames) {
-			frame.EnsureUboCapacity(descriptorAllocator, objectCount);
-		}
-	}
 }

@@ -72,17 +72,32 @@ namespace Fish {
 		static_assert(offsetof(GpuMeshCullInfo, firstIndex) == 8, "GpuMeshCullInfo.firstIndex 不在 8");
 		static_assert(offsetof(GpuMeshCullInfo, vertexOffset) == 12, "GpuMeshCullInfo.vertexOffset 不在 12");
 
-		struct GpuFrameCullUbo
+		// 和 cull.slang / finalize.slang 的 GpuFrameCullUbo 逐字节一致。
+		// 主 pass 用 views[0] + viewCount=1;阴影用 views[0..26] + castersOnly=1。
+		struct GpuViewPlanes
 		{
 			glm::vec4 planes[6];
+		};
+		static_assert(sizeof(GpuViewPlanes) == 96, "GpuViewPlanes 不是 96 字节");
+
+		struct GpuFrameCullUbo
+		{
+			GpuViewPlanes views[k_MaxCullViews];
 			uint32_t  instanceCount;
 			uint32_t  meshCount;
-			uint32_t  pad0;
-			uint32_t  pad1;
+			uint32_t  viewCount;
+			uint32_t  castersOnly;
 		};
-		static_assert(sizeof(GpuFrameCullUbo) == 112, "GpuFrameCullUbo 不是 112 字节");
-		static_assert(offsetof(GpuFrameCullUbo, instanceCount) == 96, "GpuFrameCullUbo.instanceCount 不在 96");
-		static_assert(offsetof(GpuFrameCullUbo, meshCount) == 100, "GpuFrameCullUbo.meshCount 不在 100");
+		static_assert(sizeof(GpuFrameCullUbo) == k_MaxCullViews * 96 + 16,
+			"GpuFrameCullUbo 大小不对");
+		static_assert(offsetof(GpuFrameCullUbo, instanceCount) == k_MaxCullViews * 96,
+			"GpuFrameCullUbo.instanceCount 偏移不对");
+		static_assert(offsetof(GpuFrameCullUbo, meshCount) == k_MaxCullViews * 96 + 4,
+			"GpuFrameCullUbo.meshCount 偏移不对");
+		static_assert(offsetof(GpuFrameCullUbo, viewCount) == k_MaxCullViews * 96 + 8,
+			"GpuFrameCullUbo.viewCount 偏移不对");
+		static_assert(offsetof(GpuFrameCullUbo, castersOnly) == k_MaxCullViews * 96 + 12,
+			"GpuFrameCullUbo.castersOnly 偏移不对");
 
 		glm::mat4 ResolvePassVP(const std::vector<glm::mat4>& cameraVPs,
 			const std::array<CameraId, k_RenderPassCount>& passCameras, RenderPass pass)
@@ -104,6 +119,29 @@ namespace Fish {
 			if (id == k_InvalidCameraId || id >= cameraPositions.size())
 				return glm::vec3(0.0f);
 			return cameraPositions[id];
+		}
+
+		// 从 viewProj 提取 6 个视锥平面。Vulkan 深度 [0,1]:近平面是第 3 行,
+		// 远平面是第 4 行减第 3 行;法线朝视锥内。约定和 ShadowCascadeCamera::Fit 一致。
+		void ExtractFrustumPlanes(const glm::mat4& viewProj, std::array<glm::vec4, 6>& out)
+		{
+			const auto row = [&viewProj](int r) {
+				return glm::vec4(viewProj[0][r], viewProj[1][r], viewProj[2][r], viewProj[3][r]);
+			};
+			const auto normalizePlane = [](const glm::vec4& plane) {
+				const float length = glm::length(glm::vec3(plane));
+				return length > 0.0f ? plane / length : plane;
+			};
+			const glm::vec4 r0 = row(0);
+			const glm::vec4 r1 = row(1);
+			const glm::vec4 r2 = row(2);
+			const glm::vec4 r3 = row(3);
+			out[0] = normalizePlane(r0 + r3); // left
+			out[1] = normalizePlane(r3 - r0); // right
+			out[2] = normalizePlane(r1 + r3); // bottom
+			out[3] = normalizePlane(r3 - r1); // top
+			out[4] = normalizePlane(r2);      // near
+			out[5] = normalizePlane(r3 - r2); // far
 		}
 
 		void AppendShapeVertices(std::vector<BatchVertex>& out, const DrawBatch& batch)
@@ -820,7 +858,10 @@ namespace Fish {
 		std::vector<GpuInstanceBounds> bounds(items.size());
 		std::vector<uint32_t> instanceMesh(items.size());
 		for (size_t i = 0; i < items.size(); ++i) {
-			bounds[i] = GpuInstanceBounds{ .min = boundsMin[i], .max = boundsMax[i] };
+			// min.w 原来没用,拿它存 castsShadow:阴影剔除在 GPU 上按它过滤。
+			glm::vec4 boxMin = boundsMin[i];
+			boxMin.w = items[i].castsShadow ? 1.0f : 0.0f;
+			bounds[i] = GpuInstanceBounds{ .min = boxMin, .max = boundsMax[i] };
 			instanceMesh[i] = items[i].meshId;
 		}
 
@@ -845,6 +886,8 @@ namespace Fish {
 			(items.size() + k_CullThreadsPerGroup - 1) / k_CullThreadsPerGroup);
 		FS_CORE_ASSERT(limits.maxComputeWorkGroupCount[0] >= cullGroups,
 			"设备 maxComputeWorkGroupCount 小于 cull 组数");
+		FS_CORE_ASSERT(limits.maxComputeWorkGroupCount[1] >= k_MaxCullViews,
+			"设备 maxComputeWorkGroupCount[1] 小于 view 数");
 
 		// ---- 静态 SSBO,一次上传 ----
 		const vk::DeviceSize instanceBytes =
@@ -936,33 +979,84 @@ namespace Fish {
 					.offset = 0, .range = frameUboBytes });
 		}
 
+		// ---- 阴影 GPU-driven 每帧槽资源 + 第二个 set 3(同一布局) ----
+		const vk::DeviceSize shadowCountsMaxBytes =
+			static_cast<vk::DeviceSize>(k_MaxShadowViews) * meshCount * sizeof(uint32_t);
+		const vk::DeviceSize shadowVisibleMaxBytes =
+			static_cast<vk::DeviceSize>(k_MaxShadowViews) * items.size() * sizeof(uint32_t);
+		const vk::DeviceSize shadowCommandMaxBytes =
+			static_cast<vk::DeviceSize>(k_MaxShadowViews) * meshCount * sizeof(vk::DrawIndexedIndirectCommand);
+		const vk::DeviceSize shadowReadbackBytes = shadowCountsMaxBytes + shadowCommandMaxBytes;
+
+		for (uint32_t slot = 0; slot < k_MaxFramesInFlight; ++slot) {
+			GpuShadowDrivenFrame& shadow = m_ShadowDrivenFrames[slot];
+
+			shadow.meshCounts = Buffer(shadowCountsMaxBytes,
+				vk::BufferUsageFlagBits::eStorageBuffer |
+				vk::BufferUsageFlagBits::eTransferDst |
+				vk::BufferUsageFlagBits::eTransferSrc,
+				vk::MemoryPropertyFlagBits::eDeviceLocal, m_DeviceContext.get());
+			shadow.visibleIds = Buffer(shadowVisibleMaxBytes,
+				vk::BufferUsageFlagBits::eStorageBuffer |
+				vk::BufferUsageFlagBits::eTransferSrc,
+				vk::MemoryPropertyFlagBits::eDeviceLocal, m_DeviceContext.get());
+			shadow.commands = Buffer(shadowCommandMaxBytes,
+				vk::BufferUsageFlagBits::eStorageBuffer |
+				vk::BufferUsageFlagBits::eIndirectBuffer |
+				vk::BufferUsageFlagBits::eTransferSrc,
+				vk::MemoryPropertyFlagBits::eDeviceLocal, m_DeviceContext.get());
+			shadow.frameUbo = Buffer(frameUboBytes, vk::BufferUsageFlagBits::eUniformBuffer,
+				vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+				m_DeviceContext.get());
+			shadow.frameUboMapped = shadow.frameUbo.map(0, frameUboBytes);
+
+			// 异步回读目标:前段 meshCounts(按最大 view 数预留),后段 commands。
+			shadow.readback = Buffer(shadowReadbackBytes, vk::BufferUsageFlagBits::eTransferDst,
+				vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+				m_DeviceContext.get());
+			shadow.readbackMapped = shadow.readback.map(0, shadowReadbackBytes);
+			shadow.lastRecordedFrame = 0;
+			shadow.lastRecordedViewCount = 0;
+
+			shadow.descriptorSet = m_DescriptorAllocator.allocateSet(k_GpuDrivenSet);
+			m_DescriptorAllocator.writeStorageBuffer(shadow.descriptorSet, k_InstanceDataBinding,
+				vk::DescriptorBufferInfo{ .buffer = *m_InstanceDataBuffer.getHandle(),
+					.offset = 0, .range = instanceBytes });
+			m_DescriptorAllocator.writeStorageBuffer(shadow.descriptorSet, k_BoundsBinding,
+				vk::DescriptorBufferInfo{ .buffer = *m_BoundsBuffer.getHandle(),
+					.offset = 0, .range = boundsBytes });
+			m_DescriptorAllocator.writeStorageBuffer(shadow.descriptorSet, k_InstanceMeshBinding,
+				vk::DescriptorBufferInfo{ .buffer = *m_InstanceMeshBuffer.getHandle(),
+					.offset = 0, .range = instanceMeshBytes });
+			m_DescriptorAllocator.writeStorageBuffer(shadow.descriptorSet, k_MeshCullInfoBinding,
+				vk::DescriptorBufferInfo{ .buffer = *m_MeshCullInfoBuffer.getHandle(),
+					.offset = 0, .range = meshCullInfoBytes });
+			m_DescriptorAllocator.writeStorageBuffer(shadow.descriptorSet, k_MeshCountsBinding,
+				vk::DescriptorBufferInfo{ .buffer = *shadow.meshCounts.getHandle(),
+					.offset = 0, .range = shadowCountsMaxBytes });
+			m_DescriptorAllocator.writeStorageBuffer(shadow.descriptorSet, k_VisibleIdsBinding,
+				vk::DescriptorBufferInfo{ .buffer = *shadow.visibleIds.getHandle(),
+					.offset = 0, .range = shadowVisibleMaxBytes });
+			m_DescriptorAllocator.writeStorageBuffer(shadow.descriptorSet, k_CommandsBinding,
+				vk::DescriptorBufferInfo{ .buffer = *shadow.commands.getHandle(),
+					.offset = 0, .range = shadowCommandMaxBytes });
+			m_DescriptorAllocator.writeUniformBuffer(shadow.descriptorSet, k_FrameCullUboBinding,
+				vk::DescriptorBufferInfo{ .buffer = *shadow.frameUbo.getHandle(),
+					.offset = 0, .range = frameUboBytes });
+		}
+
 		FS_CORE_INFO("GPU-driven 静态数据已上传: {} 实例, {} mesh;"
-			" per-frame: meshCounts {}B, visibleIds {}B, commands {}B, frameUbo {}B (x{})",
+			" per-frame: meshCounts {}B, visibleIds {}B, commands {}B, frameUbo {}B (x{});"
+			" shadow(x{}, max {} views): meshCounts {}B, visibleIds {}B, commands {}B",
 			items.size(), meshCount, meshCountsBytes, visibleIdsBytes, commandBytes,
-			frameUboBytes, k_MaxFramesInFlight);
+			frameUboBytes, k_MaxFramesInFlight,
+			k_MaxFramesInFlight, k_MaxShadowViews, shadowCountsMaxBytes, shadowVisibleMaxBytes,
+			shadowCommandMaxBytes);
 	}
 
-	// 从主相机 viewProj 提取 6 个视锥平面。约定和 ShadowCascadeCamera::Fit 一致:
-	// Vulkan 深度 [0,1],近平面是第 3 行,远平面是第 4 行减第 3 行;法线朝视锥内。
 	void VulkanRendererAPI::ComputeFrustumPlanes(const glm::mat4& viewProj)
 	{
-		const auto row = [&viewProj](int r) {
-			return glm::vec4(viewProj[0][r], viewProj[1][r], viewProj[2][r], viewProj[3][r]);
-		};
-		const auto normalizePlane = [](const glm::vec4& plane) {
-			const float length = glm::length(glm::vec3(plane));
-			return length > 0.0f ? plane / length : plane;
-		};
-		const glm::vec4 r0 = row(0);
-		const glm::vec4 r1 = row(1);
-		const glm::vec4 r2 = row(2);
-		const glm::vec4 r3 = row(3);
-		m_CurrentFrustumPlanes[0] = normalizePlane(r0 + r3); // left
-		m_CurrentFrustumPlanes[1] = normalizePlane(r3 - r0); // right
-		m_CurrentFrustumPlanes[2] = normalizePlane(r1 + r3); // bottom
-		m_CurrentFrustumPlanes[3] = normalizePlane(r3 - r1); // top
-		m_CurrentFrustumPlanes[4] = normalizePlane(r2);      // near
-		m_CurrentFrustumPlanes[5] = normalizePlane(r3 - r2); // far
+		ExtractFrustumPlanes(viewProj, m_CurrentFrustumPlanes);
 	}
 
 	// 异步回读:从本帧槽的 host 可见 readback 内存里读 meshCounts 和 commands,
@@ -1181,6 +1275,272 @@ namespace Fish {
 
 		FS_CORE_INFO("cull readback: gpu visible {}/{} (culled {}), meshes={}, mismatches={}, invalidIds={}, duplicates={}",
 			gpuTotal, instanceCount, instanceCount - gpuTotal, meshCount, mismatches, invalidIds, duplicates);
+	}
+
+	// 阴影异步回读:读回每个 view 的 meshCounts 和 commands(滞后 k_MaxFramesInFlight 帧),
+	// 求每 view 可见数、总可见 pair 和剔除 pair,核对 commands 与 counts 一致;
+	// 分布变化时写 <OutputDir>/shadow_cull_views.txt。
+	void VulkanRendererAPI::ConsumeShadowCullReadback(uint32_t frameSlot)
+	{
+		GpuShadowDrivenFrame& shadowFrame = m_ShadowDrivenFrames[frameSlot];
+		if (shadowFrame.lastRecordedFrame == 0 || shadowFrame.readbackMapped == nullptr)
+			return;
+
+		const uint64_t sourceFrame = shadowFrame.lastRecordedFrame;
+		const uint32_t viewCount = shadowFrame.lastRecordedViewCount;
+		shadowFrame.lastRecordedFrame = 0;
+		if (viewCount == 0)
+			return;
+
+		const uint32_t meshCount = static_cast<uint32_t>(m_Meshes.size());
+		const std::vector<Instance>& items = InstanceTable();
+		const vk::DeviceSize countsBytes =
+			static_cast<vk::DeviceSize>(viewCount) * meshCount * sizeof(uint32_t);
+		const vk::DeviceSize countsRegionMaxBytes =
+			static_cast<vk::DeviceSize>(k_MaxShadowViews) * meshCount * sizeof(uint32_t);
+		const vk::DeviceSize commandBytes =
+			static_cast<vk::DeviceSize>(viewCount) * meshCount * sizeof(vk::DrawIndexedIndirectCommand);
+		const auto* bytes = static_cast<const uint8_t*>(shadowFrame.readbackMapped);
+
+		std::vector<uint32_t> meshCounts(static_cast<size_t>(viewCount) * meshCount);
+		memcpy(meshCounts.data(), bytes, static_cast<size_t>(countsBytes));
+		std::vector<vk::DrawIndexedIndirectCommand> commands(
+			static_cast<size_t>(viewCount) * meshCount);
+		memcpy(commands.data(), bytes + countsRegionMaxBytes, static_cast<size_t>(commandBytes));
+
+		uint64_t casterCount = 0;
+		for (const Instance& instance : items) {
+			if (instance.castsShadow)
+				++casterCount;
+		}
+
+		std::vector<uint32_t> viewVisible(viewCount, 0);
+		uint64_t visiblePairs = 0;
+		uint64_t commandInstances = 0;
+		uint32_t mismatches = 0;
+		for (uint32_t v = 0; v < viewCount; ++v) {
+			for (uint32_t m = 0; m < meshCount; ++m) {
+				const uint32_t index = v * meshCount + m;
+				const uint32_t count = meshCounts[index];
+				viewVisible[v] += count;
+				commandInstances += commands[index].instanceCount;
+				if (commands[index].instanceCount != count) {
+					if (mismatches < 8) {
+						FS_CORE_ERROR("shadow cull async readback mismatch view {} mesh {}: "
+							"meshCounts={} commands.instanceCount={}",
+							v, m, count, commands[index].instanceCount);
+					}
+					++mismatches;
+				}
+			}
+			visiblePairs += viewVisible[v];
+		}
+		if (mismatches > 0) {
+			FS_CORE_ERROR("shadow cull async readback: {} mismatches (source frame {})",
+				mismatches, sourceFrame);
+		}
+
+		const uint64_t totalPairs = static_cast<uint64_t>(viewCount) * casterCount;
+		const uint64_t culledPairs = totalPairs >= visiblePairs ? totalPairs - visiblePairs : 0;
+
+		m_ShadowCullSourceFrame = sourceFrame;
+		m_ShadowCullViewCount = viewCount;
+		m_ShadowCullVisiblePairs = visiblePairs;
+		m_ShadowCullCulledPairs = culledPairs;
+		m_ShadowCullStatsValid = true;
+
+		if (visiblePairs != m_LastLoggedShadowVisible || culledPairs != m_LastLoggedShadowCulled) {
+			m_LastLoggedShadowVisible = visiblePairs;
+			m_LastLoggedShadowCulled = culledPairs;
+			FS_CORE_INFO("shadow cull async readback (source frame {}): views {}, "
+				"visible pairs {}/{}, culled pairs {}, command instance sum {}, mismatches {}",
+				sourceFrame, viewCount, visiblePairs, totalPairs, culledPairs,
+				commandInstances, mismatches);
+		}
+
+		if (viewVisible != m_LastWrittenShadowViewCounts) {
+			m_LastWrittenShadowViewCounts = viewVisible;
+			const std::filesystem::path path =
+				std::filesystem::path(Diagnostics::Session::Get().OutputDir()) / "shadow_cull_views.txt";
+			std::ofstream out(path, std::ios::out | std::ios::trunc);
+			if (!out) {
+				FS_CORE_WARN("shadow cull async readback: 写不了 {}", path.string());
+			}
+			else {
+				out << "# shadow cull per-view visible counts (async readback, rewritten when distribution changes)\n";
+				out << "# view kind light face visible caster_total\n";
+				out << "source_frame " << sourceFrame << "\n";
+				out << "view_count " << viewCount << "\n";
+				out << "caster_instances " << casterCount << "\n";
+				out << "visible_pairs " << visiblePairs << "\n";
+				out << "culled_pairs " << culledPairs << "\n";
+				out << "command_count_mismatches " << mismatches << "\n";
+				for (uint32_t v = 0; v < viewCount; ++v) {
+					if (v < k_ShadowCascadeCount) {
+						out << v << " cascade -1 -1 " << viewVisible[v] << ' ' << casterCount << '\n';
+					}
+					else {
+						const uint32_t rem = v - k_ShadowCascadeCount;
+						out << v << " point_light " << rem / k_PointShadowFaceCount
+							<< ' ' << rem % k_PointShadowFaceCount << ' '
+							<< viewVisible[v] << ' ' << casterCount << '\n';
+					}
+				}
+			}
+		}
+	}
+
+	// 诊断回读:把阴影每帧槽的 commands / meshCounts / visibleIds 拷回 host,和 CPU 用
+	// m_ShadowViewPlanes 算出的参考剔除逐 view 逐 mesh 比对。只在 FS_CULL_READBACK_FRAME
+	// 指定的那一帧调用(紧跟 ValidateCullReadback 之后)。
+	void VulkanRendererAPI::ValidateShadowCullReadback(uint32_t frameSlot)
+	{
+		const std::vector<Instance>& items = InstanceTable();
+		const InstanceRegistry& registry = Registry();
+		const uint32_t instanceCount = static_cast<uint32_t>(items.size());
+		const uint32_t meshCount = static_cast<uint32_t>(m_Meshes.size());
+		const uint32_t viewCount = m_ShadowViewCount;
+		const GpuShadowDrivenFrame& frame = m_ShadowDrivenFrames[frameSlot];
+		FS_CORE_ASSERT(viewCount <= k_MaxShadowViews, "阴影 view 数超过上限");
+		if (viewCount == 0)
+			return;
+
+		const auto readbackBuffer = [&](const Buffer& src, vk::DeviceSize bytes) -> std::vector<uint8_t>
+		{
+			Buffer staging(bytes, vk::BufferUsageFlagBits::eTransferDst,
+				vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+				m_DeviceContext.get());
+			staging.copyBuffer(src.getHandle(), 0, 0, bytes, m_TransientPool);
+			std::vector<uint8_t> result(static_cast<size_t>(bytes));
+			memcpy(result.data(), staging.map(0, bytes), static_cast<size_t>(bytes));
+			staging.unmap();
+			return result;
+		};
+
+		const size_t entryCount = static_cast<size_t>(viewCount) * meshCount;
+		const vk::DeviceSize commandBytes =
+			static_cast<vk::DeviceSize>(entryCount) * sizeof(vk::DrawIndexedIndirectCommand);
+		const std::vector<vk::DrawIndexedIndirectCommand> gpuCommands =
+			[&] {
+				const std::vector<uint8_t> bytes = readbackBuffer(frame.commands, commandBytes);
+				std::vector<vk::DrawIndexedIndirectCommand> out(entryCount);
+				memcpy(out.data(), bytes.data(), static_cast<size_t>(commandBytes));
+				return out;
+			}();
+		const vk::DeviceSize meshCountsBytes = static_cast<vk::DeviceSize>(entryCount) * sizeof(uint32_t);
+		const std::vector<uint32_t> gpuMeshCounts =
+			[&] {
+				const std::vector<uint8_t> bytes = readbackBuffer(frame.meshCounts, meshCountsBytes);
+				std::vector<uint32_t> out(entryCount);
+				memcpy(out.data(), bytes.data(), static_cast<size_t>(meshCountsBytes));
+				return out;
+			}();
+		const vk::DeviceSize visibleIdsBytes =
+			static_cast<vk::DeviceSize>(viewCount) * instanceCount * sizeof(uint32_t);
+		const std::vector<uint32_t> gpuVisibleIds =
+			[&] {
+				const std::vector<uint8_t> bytes = readbackBuffer(frame.visibleIds, visibleIdsBytes);
+				std::vector<uint32_t> out(static_cast<size_t>(viewCount) * instanceCount);
+				memcpy(out.data(), bytes.data(), static_cast<size_t>(visibleIdsBytes));
+				return out;
+			}();
+
+		// CPU 参考:和 cull.slang 同样的中心/半长测试,按 view 分别算,外加 castsShadow 过滤。
+		const std::vector<glm::vec4>& boundsMin = registry.boundsMin();
+		const std::vector<glm::vec4>& boundsMax = registry.boundsMax();
+		const std::vector<uint32_t>& meshBase = registry.meshBase();
+		std::vector<uint8_t> cpuVisible(static_cast<size_t>(viewCount) * instanceCount, 0);
+		std::vector<uint32_t> cpuCounts(entryCount, 0);
+		for (uint32_t v = 0; v < viewCount; ++v) {
+			const auto& planes = m_ShadowViewPlanes[v];
+			for (uint32_t i = 0; i < instanceCount; ++i) {
+				if (!items[i].castsShadow)
+					continue;
+				const glm::vec3 center = (glm::vec3(boundsMin[i]) + glm::vec3(boundsMax[i])) * 0.5f;
+				const glm::vec3 extent = (glm::vec3(boundsMax[i]) - glm::vec3(boundsMin[i])) * 0.5f;
+				bool visible = true;
+				for (const glm::vec4& plane : planes) {
+					const float distance = glm::dot(glm::vec3(plane), center) + plane.w;
+					const float radius = glm::dot(glm::abs(glm::vec3(plane)), extent);
+					if (distance + radius < 0.0f) {
+						visible = false;
+						break;
+					}
+				}
+				if (!visible)
+					continue;
+				cpuVisible[static_cast<size_t>(v) * instanceCount + i] = 1;
+				if (items[i].meshId < meshCount)
+					++cpuCounts[v * meshCount + items[i].meshId];
+			}
+		}
+
+		uint32_t gpuTotal = 0;
+		uint32_t cpuTotal = 0;
+		uint32_t mismatches = 0;
+		uint32_t invalidIds = 0;
+		uint32_t duplicates = 0;
+		std::vector<uint8_t> seen(instanceCount, 0);
+		for (uint32_t v = 0; v < viewCount; ++v) {
+			std::fill(seen.begin(), seen.end(), 0);
+			for (uint32_t m = 0; m < meshCount; ++m) {
+				const uint32_t entry = v * meshCount + m;
+				const Mesh& mesh = m_Meshes[m];
+				const vk::DrawIndexedIndirectCommand& cmd = gpuCommands[entry];
+				if (cmd.instanceCount != gpuMeshCounts[entry] ||
+					cmd.instanceCount != cpuCounts[entry]) {
+					if (mismatches < 8) {
+						FS_CORE_ERROR("shadow cull readback mismatch view {} mesh {}: "
+							"command={} count={} cpu={}",
+							v, m, cmd.instanceCount, gpuMeshCounts[entry], cpuCounts[entry]);
+					}
+					++mismatches;
+				}
+				if (cmd.indexCount != mesh.indexCount || cmd.firstIndex != mesh.firstIndex ||
+					cmd.vertexOffset != static_cast<int32_t>(mesh.firstVertex) ||
+					cmd.firstInstance != v * instanceCount + meshBase[m]) {
+					if (mismatches < 8)
+						FS_CORE_ERROR("shadow cull readback command field mismatch view {} mesh {}", v, m);
+					++mismatches;
+				}
+				gpuTotal += cmd.instanceCount;
+				for (uint32_t slot = 0; slot < cmd.instanceCount && slot < instanceCount; ++slot) {
+					const uint32_t listIndex = v * instanceCount + meshBase[m] + slot;
+					if (listIndex >= static_cast<uint32_t>(viewCount) * instanceCount) {
+						++invalidIds;
+						continue;
+					}
+					const uint32_t id = gpuVisibleIds[listIndex];
+					if (id >= instanceCount || items[id].meshId != m || !items[id].castsShadow ||
+						cpuVisible[static_cast<size_t>(v) * instanceCount + id] == 0) {
+						if (invalidIds < 8) {
+							FS_CORE_ERROR("shadow cull readback invalid visibleIds edge: "
+								"view {} mesh {} slot {} id {}", v, m, slot, id);
+						}
+						++invalidIds;
+						continue;
+					}
+					if (seen[id] != 0)
+						++duplicates;
+					seen[id] = 1;
+				}
+			}
+			for (uint32_t m = 0; m < meshCount; ++m)
+				cpuTotal += cpuCounts[v * meshCount + m];
+		}
+
+		if (gpuTotal != cpuTotal) {
+			FS_CORE_ERROR("shadow cull readback total mismatch: gpu={} cpu={}", gpuTotal, cpuTotal);
+			++mismatches;
+		}
+		if (invalidIds > 0 || duplicates > 0) {
+			FS_CORE_ERROR("shadow cull readback visibleIds problems: invalid={} duplicates={}",
+				invalidIds, duplicates);
+		}
+
+		FS_CORE_INFO("shadow cull readback: views={}, gpu visible pairs={}, cpu pairs={}, "
+			"mismatches={}, invalidIds={}, duplicates={}",
+			viewCount, gpuTotal, cpuTotal, mismatches, invalidIds, duplicates);
 	}
 
 	MeshId VulkanRendererAPI::CreateMesh(const MeshVertex* vertices, uint32_t vertexCount,
@@ -1523,7 +1883,6 @@ namespace Fish {
 		const std::vector<glm::vec3>& cameraPositions,
 		const std::array<CameraId, k_RenderPassCount>& passCameras,
 		const std::array<ShadowCascadeCamera, 3>& shadowCascades,
-		const std::array<std::vector<uint32_t>, 3>& shadowLists,
 		float exposure,
 		const std::vector<PointLight>& pointLights,
 		const PointShadowFrameData& pointShadow)
@@ -1553,6 +1912,18 @@ namespace Fish {
 		const glm::mat4 mainVP = ResolvePassVP(cameraVPs, passCameras, RenderPass::Main);
 		ComputeFrustumPlanes(mainVP);
 
+		// 阴影 view 表:0..2 = 三档级联,3 + light*6 + face = 点光面。
+		// 级联平面 Fit 里已经算好;点光面从 faceVP 现提,约定和主 pass 一样。
+		const uint32_t shadowViewCount = 3 + pointLightCount * k_PointShadowFaceCount;
+		FS_CORE_ASSERT(shadowViewCount <= k_MaxShadowViews, "阴影 view 数超过上限");
+		for (uint32_t i = 0; i < 3; ++i)
+			m_ShadowViewPlanes[i] = shadowCascades[i].GetFrustumPlanes();
+		for (uint32_t l = 0; l < pointLightCount; ++l)
+			for (uint32_t face = 0; face < k_PointShadowFaceCount; ++face)
+				ExtractFrustumPlanes(pointShadow.faceVPs[l][face],
+					m_ShadowViewPlanes[3 + l * k_PointShadowFaceCount + face]);
+		m_ShadowViewCount = shadowViewCount;
+
 		m_LastScene.hasCameraVP = true;
 		for (int column = 0; column < 4; ++column)
 			for (int row = 0; row < 4; ++row)
@@ -1578,33 +1949,65 @@ namespace Fish {
 		// 等过 fence 之后这一槽的 readback 里是上一轮(滞后 k_MaxFramesInFlight 帧)的
 		// 剔除结果,读回来算可见/剔除总数。
 		m_CullStatsValid = false;
-		if (diag.Active() && m_StaticGpuDataUploaded && !items.empty())
+		m_ShadowCullStatsValid = false;
+		if (diag.Active() && m_StaticGpuDataUploaded && !items.empty()) {
 			ConsumeCullReadback(frameSlot);
+			ConsumeShadowCullReadback(frameSlot);
+		}
 
 		// 等过 fence 之后这一槽的 frameUbo 才安全可写;写本帧的视锥平面和数量。
 		if (m_StaticGpuDataUploaded && !items.empty()) {
+			const uint32_t meshCount = static_cast<uint32_t>(m_Meshes.size());
+			const uint32_t instanceCount = static_cast<uint32_t>(items.size());
+
 			GpuFrameCullUbo frameCull{};
-			for (int i = 0; i < 6; ++i)
-				frameCull.planes[i] = m_CurrentFrustumPlanes[i];
-			frameCull.instanceCount = static_cast<uint32_t>(items.size());
-			frameCull.meshCount = static_cast<uint32_t>(m_Meshes.size());
+			frameCull.views[0].planes[0] = m_CurrentFrustumPlanes[0];
+			frameCull.views[0].planes[1] = m_CurrentFrustumPlanes[1];
+			frameCull.views[0].planes[2] = m_CurrentFrustumPlanes[2];
+			frameCull.views[0].planes[3] = m_CurrentFrustumPlanes[3];
+			frameCull.views[0].planes[4] = m_CurrentFrustumPlanes[4];
+			frameCull.views[0].planes[5] = m_CurrentFrustumPlanes[5];
+			frameCull.instanceCount = instanceCount;
+			frameCull.meshCount = meshCount;
+			frameCull.viewCount = 1;
+			frameCull.castersOnly = 0;
 			memcpy(m_GpuDrivenFrames[frameSlot].frameUboMapped, &frameCull, sizeof(frameCull));
+
+			GpuFrameCullUbo shadowCull{};
+			for (uint32_t v = 0; v < m_ShadowViewCount; ++v) {
+				for (int p = 0; p < 6; ++p)
+					shadowCull.views[v].planes[p] = m_ShadowViewPlanes[v][p];
+			}
+			shadowCull.instanceCount = instanceCount;
+			shadowCull.meshCount = meshCount;
+			shadowCull.viewCount = m_ShadowViewCount;
+			shadowCull.castersOnly = 1;
+			memcpy(m_ShadowDrivenFrames[frameSlot].frameUboMapped, &shadowCull, sizeof(shadowCull));
 		}
 
 		// 等过这一槽的 fence 之后,上一轮写进去的时间戳才可读。读的是"上一轮"
 		// 的 GPU 时间 —— GPU 通常比 CPU 慢一两帧,这是时间戳查询的固有延迟。
 		if (diag.Active() && frame.HasTimestamps() && frame.TimestampPending()) {
-			uint64_t values[2] = { 0, 0 };
+			// 5 个时间戳:帧首 / 阴影段结束 / 主 pass 剔除 compute 结束 / 主 pass 结束 / 帧尾。
+			uint64_t values[5] = { 0, 0, 0, 0, 0 };
 			const vk::Result queryResult = frame.timestampQueryPool().getResults(
-				0, 2, sizeof(values), values, sizeof(uint64_t), vk::QueryResultFlagBits::e64);
+				0, 5, sizeof(values), values, sizeof(uint64_t), vk::QueryResultFlagBits::e64);
 			if (queryResult == vk::Result::eSuccess) {
 				const uint32_t validBits = frame.TimestampValidBits();
 				const uint64_t mask = validBits >= 64 ? ~0ull : ((1ull << validBits) - 1ull);
-				const uint64_t beginTicks = values[0] & mask;
-				const uint64_t endTicks   = values[1] & mask;
-				if (endTicks >= beginTicks) {
-					timings.gpuTotalNs = static_cast<uint64_t>(
-						static_cast<double>(endTicks - beginTicks) * m_TimestampPeriodNs);
+				uint64_t ticks[5];
+				for (int i = 0; i < 5; ++i)
+					ticks[i] = values[i] & mask;
+				const auto toNs = [this](uint64_t delta) {
+					return static_cast<uint64_t>(
+						static_cast<double>(delta) * m_TimestampPeriodNs);
+				};
+				if (ticks[4] >= ticks[0]) {
+					timings.gpuTotalNs = toNs(ticks[4] - ticks[0]);
+					timings.gpuShadowNs = ticks[1] >= ticks[0] ? toNs(ticks[1] - ticks[0]) : 0;
+					timings.gpuMainComputeNs = ticks[2] >= ticks[1] ? toNs(ticks[2] - ticks[1]) : 0;
+					timings.gpuMainPassNs = ticks[3] >= ticks[2] ? toNs(ticks[3] - ticks[2]) : 0;
+					timings.gpuPostNs = ticks[4] >= ticks[3] ? toNs(ticks[4] - ticks[3]) : 0;
 				}
 			}
 			frame.SetTimestampPending(false);
@@ -1647,17 +2050,6 @@ namespace Fish {
 				m_DeviceContext.get());
 			m_ScreenshotBufferSize = screenshotBytes;
 		}
-
-		// 阴影 pass 和主 pass 共用同一个逐物体 UBO 环。阴影列表按级联剔除,
-		// 同一实例可能同时落进多个级联,所以不能按 items.size() * 2 估。
-		// 点光 cube 每个面复用同一批 offset,所以每盏灯只按列表大小算一次。
-		// 主 pass 的实例数据走 set 3 的 SSBO,不再进这个环。
-		uint32_t objectPushes = 0;
-		for (const std::vector<uint32_t>& list : shadowLists)
-			objectPushes += static_cast<uint32_t>(list.size());
-		for (uint32_t i = 0; i < pointLightCount; ++i)
-			objectPushes += static_cast<uint32_t>(pointShadow.casterLists[i].size());
-		frame.EnsureUboCapacity(m_DescriptorAllocator, objectPushes);
 
 		vk::Result acquireResult = vk::Result::eSuccess;
 		uint32_t   imageIndex = 0;
@@ -1702,6 +2094,11 @@ namespace Fish {
 			counters.cullVisible = m_CullVisible;
 			counters.cullCulled = m_CullCulled;
 		}
+		counters.shadowViews = m_ShadowViewCount;
+		if (m_ShadowCullStatsValid) {
+			counters.shadowCullVisible = m_ShadowCullVisiblePairs;
+			counters.shadowCullCulled = m_ShadowCullCulledPairs;
+		}
 
 		vk::raii::CommandBuffer& commandBuffer = frame.commandBuffer();
 		commandBuffer.reset();
@@ -1709,7 +2106,7 @@ namespace Fish {
 		commandBuffer.begin(vk::CommandBufferBeginInfo{});
 
 		if (frame.HasTimestamps()) {
-			commandBuffer.resetQueryPool(*frame.timestampQueryPool(), 0, 2);
+			commandBuffer.resetQueryPool(*frame.timestampQueryPool(), 0, 5);
 			commandBuffer.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe,
 				*frame.timestampQueryPool(), 0);
 		}
@@ -1718,10 +2115,6 @@ namespace Fish {
 			commandBuffer.beginQuery(*frame.statisticsQueryPool(), 0);
 		}
 		BeginDebugLabel(commandBuffer, "Frame");
-
-		// 环形缓冲的写游标归零。放在两条 pass 之前是安全的:到这个点已经等过
-		// 这个帧槽的 fence,GPU 不再读它那块 UBO 了。
-		frame.ResetObjects();
 
 		// 每帧的相机/级联 UBO。必须在这个帧槽的 fence 等过之后写。
 		MainCameraUbo mainCameraUbo{};
@@ -1763,7 +2156,108 @@ namespace Fish {
 			counters.descriptorSetBinds++;
 		}
 
-		// ---- 阴影 pass:三个级联,各自一张深度图 ----
+		// ---- 阴影 GPU-driven:剔除 + finalize(27 个 view),必须在阴影渲染之前 ----
+		if (m_StaticGpuDataUploaded && !items.empty()) {
+			GpuShadowDrivenFrame& shadowFrame = m_ShadowDrivenFrames[frameSlot];
+			const uint32_t meshCount = static_cast<uint32_t>(m_Meshes.size());
+			const uint32_t instanceCount = static_cast<uint32_t>(items.size());
+			const uint32_t viewCount = m_ShadowViewCount;
+			const vk::DeviceSize shadowCountsBytes =
+				static_cast<vk::DeviceSize>(viewCount) * meshCount * sizeof(uint32_t);
+			const vk::DeviceSize shadowVisibleBytes =
+				static_cast<vk::DeviceSize>(viewCount) * instanceCount * sizeof(uint32_t);
+			const vk::DeviceSize shadowCommandBytes =
+				static_cast<vk::DeviceSize>(viewCount) * meshCount * sizeof(vk::DrawIndexedIndirectCommand);
+
+			auto cullShader = std::dynamic_pointer_cast<VulkanShader>(m_CullShader);
+			auto finalizeShader = std::dynamic_pointer_cast<VulkanShader>(m_FinalizeShader);
+			FS_CORE_ASSERT(cullShader && cullShader->isCompute(), "cull shader 不是 compute 模块");
+			FS_CORE_ASSERT(finalizeShader && finalizeShader->isCompute(),
+				"finalize shader 不是 compute 模块");
+
+			vk::raii::Pipeline& cullPipeline = m_PipelineCache->GetOrCreateCompute(
+				cullShader->module(), cullShader->computeEntry());
+			vk::raii::Pipeline& finalizePipeline = m_PipelineCache->GetOrCreateCompute(
+				finalizeShader->module(), finalizeShader->computeEntry());
+
+			// 1) 计数清零(TRANSFER_WRITE),等它对 cull 的原子读写可见。
+			commandBuffer.fillBuffer(*shadowFrame.meshCounts.getHandle(), 0, shadowCountsBytes, 0);
+			bufferBarrier(commandBuffer, *shadowFrame.meshCounts.getHandle(),
+				vk::PipelineStageFlagBits::eTransfer,
+				vk::AccessFlags(vk::AccessFlagBits::eTransferWrite),
+				vk::PipelineStageFlagBits::eComputeShader,
+				vk::AccessFlags(vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite),
+				0, shadowCountsBytes);
+
+			// 2) cull:二维 dispatch,x = 实例组,y = view。
+			const uint32_t dynamicOffsets[1] = { 0 };
+			commandBuffer.bindPipeline(vk::PipelineBindPoint::eCompute, *cullPipeline);
+			counters.pipelineBinds++;
+			commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eCompute,
+				m_PipelineCache->layout(), k_GpuDrivenSet, *shadowFrame.descriptorSet, dynamicOffsets);
+			counters.descriptorSetBinds++;
+			const uint32_t cullGroups =
+				(instanceCount + k_CullThreadsPerGroup - 1) / k_CullThreadsPerGroup;
+			commandBuffer.dispatch(cullGroups, viewCount, 1);
+
+			// cull 的原子写 meshCounts -> finalize 的读。
+			bufferBarrier(commandBuffer, *shadowFrame.meshCounts.getHandle(),
+				vk::PipelineStageFlagBits::eComputeShader,
+				vk::AccessFlags(vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite),
+				vk::PipelineStageFlagBits::eComputeShader,
+				vk::AccessFlags(vk::AccessFlagBits::eShaderRead),
+				0, shadowCountsBytes);
+
+			// 3) finalize:二维 dispatch,x = mesh 组,y = view。
+			commandBuffer.bindPipeline(vk::PipelineBindPoint::eCompute, *finalizePipeline);
+			counters.pipelineBinds++;
+			const uint32_t finalizeGroups =
+				(meshCount + k_CullThreadsPerGroup - 1) / k_CullThreadsPerGroup;
+			commandBuffer.dispatch(finalizeGroups, viewCount, 1);
+
+			// finalize 写 commands -> drawIndexedIndirect;cull 写 visibleIds -> 阴影 VS。
+			bufferBarrier(commandBuffer, *shadowFrame.commands.getHandle(),
+				vk::PipelineStageFlagBits::eComputeShader,
+				vk::AccessFlags(vk::AccessFlagBits::eShaderWrite),
+				vk::PipelineStageFlagBits::eDrawIndirect,
+				vk::AccessFlags(vk::AccessFlagBits::eIndirectCommandRead),
+				0, shadowCommandBytes);
+			bufferBarrier(commandBuffer, *shadowFrame.visibleIds.getHandle(),
+				vk::PipelineStageFlagBits::eComputeShader,
+				vk::AccessFlags(vk::AccessFlagBits::eShaderWrite),
+				vk::PipelineStageFlagBits::eVertexShader,
+				vk::AccessFlags(vk::AccessFlagBits::eShaderRead),
+				0, shadowVisibleBytes);
+
+			// 异步回读:和主 pass 一样,拷到本槽 host 可见内存,下一轮复用槽时读。
+			if (diag.Active()) {
+				const vk::DeviceSize countsRegionMaxBytes =
+					static_cast<vk::DeviceSize>(k_MaxShadowViews) * meshCount * sizeof(uint32_t);
+				bufferBarrier(commandBuffer, *shadowFrame.meshCounts.getHandle(),
+					vk::PipelineStageFlagBits::eComputeShader,
+					vk::AccessFlags(vk::AccessFlagBits::eShaderWrite),
+					vk::PipelineStageFlagBits::eTransfer,
+					vk::AccessFlags(vk::AccessFlagBits::eTransferRead),
+					0, shadowCountsBytes);
+				bufferBarrier(commandBuffer, *shadowFrame.commands.getHandle(),
+					vk::PipelineStageFlagBits::eComputeShader,
+					vk::AccessFlags(vk::AccessFlagBits::eShaderWrite),
+					vk::PipelineStageFlagBits::eTransfer,
+					vk::AccessFlags(vk::AccessFlagBits::eTransferRead),
+					0, shadowCommandBytes);
+				commandBuffer.copyBuffer(*shadowFrame.meshCounts.getHandle(),
+					*shadowFrame.readback.getHandle(),
+					vk::BufferCopy{ .srcOffset = 0, .dstOffset = 0, .size = shadowCountsBytes });
+				commandBuffer.copyBuffer(*shadowFrame.commands.getHandle(),
+					*shadowFrame.readback.getHandle(),
+					vk::BufferCopy{ .srcOffset = 0, .dstOffset = countsRegionMaxBytes,
+						.size = shadowCommandBytes });
+				shadowFrame.lastRecordedFrame = m_FrameNumber;
+				shadowFrame.lastRecordedViewCount = viewCount;
+			}
+		}
+
+		// ---- 阴影 pass:3 个级联 + 每盏点光 6 个面,全部走间接绘制 ----
 		{
 			auto shadowShader = std::dynamic_pointer_cast<VulkanShader>(m_ShadowShader);
 			FS_CORE_ASSERT(shadowShader, "阴影 shader 不是 Vulkan 的");
@@ -1794,208 +2288,161 @@ namespace Fish {
 			commandBuffer.setDepthTestEnable(vk::True);
 			commandBuffer.setDepthWriteEnable(vk::True);
 
-			bool shadowBuffersBound = false;
+			if (m_StaticGpuDataUploaded && !items.empty()) {
+				const uint32_t meshCount = static_cast<uint32_t>(m_Meshes.size());
+				GpuShadowDrivenFrame& shadowFrame = m_ShadowDrivenFrames[frameSlot];
+				const vk::DeviceSize viewStride =
+					static_cast<vk::DeviceSize>(meshCount) * sizeof(vk::DrawIndexedIndirectCommand);
 
-			for (uint32_t cascade = 0; cascade < k_ShadowCascadeCount; ++cascade) {
-				Image& shadowImage = m_ShadowImages[cascade];
-				const uint32_t size = k_ShadowCascadeResolutions[cascade];
+				// set 3 阴影描述符集、顶点/索引缓冲只绑一次;图形 bind point 的绑定
+				// 跨 begin/endRendering 保持。
+				const uint32_t offsets[1] = { 0 };
+				commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
+					m_PipelineCache->layout(), k_GpuDrivenSet, *shadowFrame.descriptorSet, offsets);
+				counters.descriptorSetBinds++;
+				commandBuffer.bindVertexBuffers(0, *m_MeshVertexBuffer.getHandle(), { 0 });
+				commandBuffer.bindIndexBuffer(*m_MeshIndexBuffer.getHandle(), 0,
+					vk::IndexType::eUint32);
 
-				// oldLayout 用 Undefined:上一轮结束在 ShaderReadOnly,但内容反正要清。
-				transitionSwapImage(commandBuffer, *shadowImage.getHandle(),
-					vk::ImageLayout::eUndefined, vk::ImageLayout::eDepthAttachmentOptimal,
-					vk::AccessFlagBits::eNone, vk::AccessFlagBits::eDepthStencilAttachmentWrite,
-					vk::PipelineStageFlagBits::eTopOfPipe,
-					vk::PipelineStageFlagBits::eEarlyFragmentTests | vk::PipelineStageFlagBits::eLateFragmentTests,
-					vk::ImageAspectFlagBits::eDepth);
+				for (uint32_t cascade = 0; cascade < k_ShadowCascadeCount; ++cascade) {
+					Image& shadowImage = m_ShadowImages[cascade];
+					const uint32_t size = k_ShadowCascadeResolutions[cascade];
 
-				vk::RenderingAttachmentInfo shadowDepth{};
-				shadowDepth.imageView = *shadowImage.getView();
-				shadowDepth.imageLayout = vk::ImageLayout::eDepthAttachmentOptimal;
-				shadowDepth.loadOp = vk::AttachmentLoadOp::eClear;
-				shadowDepth.storeOp = vk::AttachmentStoreOp::eStore;
-				shadowDepth.clearValue = vk::ClearDepthStencilValue(1.0f, 0);
+					// oldLayout 用 Undefined:上一轮结束在 ShaderReadOnly,但内容反正要清。
+					transitionSwapImage(commandBuffer, *shadowImage.getHandle(),
+						vk::ImageLayout::eUndefined, vk::ImageLayout::eDepthAttachmentOptimal,
+						vk::AccessFlagBits::eNone, vk::AccessFlagBits::eDepthStencilAttachmentWrite,
+						vk::PipelineStageFlagBits::eTopOfPipe,
+						vk::PipelineStageFlagBits::eEarlyFragmentTests | vk::PipelineStageFlagBits::eLateFragmentTests,
+						vk::ImageAspectFlagBits::eDepth);
 
-				vk::RenderingInfo shadowRendering{};
-				shadowRendering.renderArea = vk::Rect2D{ vk::Offset2D{ 0, 0 },
-					vk::Extent2D{ size, size } };
-				shadowRendering.layerCount = 1;
-				shadowRendering.colorAttachmentCount = 0;
-				shadowRendering.pColorAttachments = nullptr;
-				shadowRendering.pDepthAttachment = &shadowDepth;
+					vk::RenderingAttachmentInfo shadowDepth{};
+					shadowDepth.imageView = *shadowImage.getView();
+					shadowDepth.imageLayout = vk::ImageLayout::eDepthAttachmentOptimal;
+					shadowDepth.loadOp = vk::AttachmentLoadOp::eClear;
+					shadowDepth.storeOp = vk::AttachmentStoreOp::eStore;
+					shadowDepth.clearValue = vk::ClearDepthStencilValue(1.0f, 0);
 
-				commandBuffer.beginRendering(shadowRendering);
-				BeginDebugLabel(commandBuffer, kShadowPassNames[cascade]);
+					vk::RenderingInfo shadowRendering{};
+					shadowRendering.renderArea = vk::Rect2D{ vk::Offset2D{ 0, 0 },
+						vk::Extent2D{ size, size } };
+					shadowRendering.layerCount = 1;
+					shadowRendering.colorAttachmentCount = 0;
+					shadowRendering.pColorAttachments = nullptr;
+					shadowRendering.pDepthAttachment = &shadowDepth;
 
-				vk::Viewport shadowViewport{ 0.0f, 0.0f,
-					static_cast<float>(size), static_cast<float>(size), 0.0f, 1.0f };
-				commandBuffer.setViewport(0, shadowViewport);
-				commandBuffer.setScissor(0, vk::Rect2D{ vk::Offset2D{ 0, 0 },
-					vk::Extent2D{ size, size } });
+					commandBuffer.beginRendering(shadowRendering);
+					BeginDebugLabel(commandBuffer, kShadowPassNames[cascade]);
 
-				commandBuffer.pushConstants<uint32_t>(m_PipelineCache->layout(),
-					vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
-					0, cascade);
-				counters.pushConstantCalls++;
-
-				for (uint32_t index : shadowLists[cascade]) {
-					const Instance& instance = items[index];
-					if (instance.meshId >= m_Meshes.size()) {
-						counters.skippedInvalidMesh++;
-						continue;
-					}
-					const Mesh& mesh = m_Meshes[instance.meshId];
-
-					const uint32_t dynamicOffset = frame.PushObjectUbo(instance.transform,
-						instance.color, instance.textureSlot, instance.samplerSlot,
-						instance.normalmap_slot, instance.normalmapSamplerSlot,
-						instance.roughness, instance.metallic, instance.emissive);
-					commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
-						m_PipelineCache->layout(), k_ObjectUboSet, *frame.descriptorSet(), dynamicOffset);
-					counters.descriptorSetBinds++;
-
-					if (!shadowBuffersBound) {
-						commandBuffer.bindVertexBuffers(0, *m_MeshVertexBuffer.getHandle(), { 0 });
-						commandBuffer.bindIndexBuffer(*m_MeshIndexBuffer.getHandle(), 0,
-							vk::IndexType::eUint32);
-						shadowBuffersBound = true;
-					}
-
-					CoveragePoints::RenderMeshPath.Hit();
-					if (mesh.indexCount > 0) {
-						commandBuffer.drawIndexed(mesh.indexCount, 1, mesh.firstIndex,
-							static_cast<int32_t>(mesh.firstVertex), 0);
-						counters.indexedDraws++;
-						CoveragePoints::RenderIndexed.Hit();
-					}
-					else {
-						commandBuffer.draw(mesh.vertexCount, 1, mesh.firstVertex, 0);
-						counters.nonIndexedDraws++;
-						CoveragePoints::RenderNonIndexed.Hit();
-					}
-					counters.drawnShadow++;
-				}
-
-				EndDebugLabel(commandBuffer);
-				commandBuffer.endRendering();
-
-				// 主 pass 要从片元着色器采样这张图,写完才能读。
-				transitionSwapImage(commandBuffer, *shadowImage.getHandle(),
-					vk::ImageLayout::eDepthAttachmentOptimal, vk::ImageLayout::eShaderReadOnlyOptimal,
-					vk::AccessFlagBits::eDepthStencilAttachmentWrite, vk::AccessFlagBits::eShaderRead,
-					vk::PipelineStageFlagBits::eEarlyFragmentTests | vk::PipelineStageFlagBits::eLateFragmentTests,
-					vk::PipelineStageFlagBits::eFragmentShader,
-					vk::ImageAspectFlagBits::eDepth);
-			}
-
-			// ---- 点光 cube 阴影:每盏 6 个面 ----
-			for (uint32_t lightIndex = 0; lightIndex < pointLightCount; ++lightIndex) {
-				Image& cubeImage = m_PointShadowImages[lightIndex];
-
-				// 整张 cube 图一次转换 6 层。
-				transitionSwapImage(commandBuffer, *cubeImage.getHandle(),
-					vk::ImageLayout::eUndefined, vk::ImageLayout::eDepthAttachmentOptimal,
-					vk::AccessFlagBits::eNone, vk::AccessFlagBits::eDepthStencilAttachmentWrite,
-					vk::PipelineStageFlagBits::eTopOfPipe,
-					vk::PipelineStageFlagBits::eEarlyFragmentTests | vk::PipelineStageFlagBits::eLateFragmentTests,
-					vk::ImageAspectFlagBits::eDepth, k_PointShadowFaceCount);
-
-				// 同一实例的 ObjectUbo 6 个面共用一份,只推一次。
-				struct PushedCaster { uint32_t instanceIndex; uint32_t offset; };
-				std::vector<PushedCaster> casters;
-				casters.reserve(pointShadow.casterLists[lightIndex].size());
-				for (uint32_t instanceIndex : pointShadow.casterLists[lightIndex]) {
-					const Instance& instance = items[instanceIndex];
-					if (instance.meshId >= m_Meshes.size()) {
-						counters.skippedInvalidMesh++;
-						continue;
-					}
-					const uint32_t offset = frame.PushObjectUbo(instance.transform,
-						instance.color, instance.textureSlot, instance.samplerSlot,
-						instance.normalmap_slot, instance.normalmapSamplerSlot,
-						instance.roughness, instance.metallic, instance.emissive);
-					casters.push_back({ instanceIndex, offset });
-				}
-
-				for (uint32_t face = 0; face < k_PointShadowFaceCount; ++face) {
-					vk::RenderingAttachmentInfo pointDepth{};
-					pointDepth.imageView = *m_PointShadowFaceViews[lightIndex][face];
-					pointDepth.imageLayout = vk::ImageLayout::eDepthAttachmentOptimal;
-					pointDepth.loadOp = vk::AttachmentLoadOp::eClear;
-					pointDepth.storeOp = vk::AttachmentStoreOp::eStore;
-					pointDepth.clearValue = vk::ClearDepthStencilValue(1.0f, 0);
-
-					vk::RenderingInfo pointRendering{};
-					pointRendering.renderArea = vk::Rect2D{ vk::Offset2D{ 0, 0 },
-						vk::Extent2D{ k_PointShadowResolution, k_PointShadowResolution } };
-					pointRendering.layerCount = 1;
-					pointRendering.colorAttachmentCount = 0;
-					pointRendering.pColorAttachments = nullptr;
-					pointRendering.pDepthAttachment = &pointDepth;
-
-					commandBuffer.beginRendering(pointRendering);
-					BeginDebugLabel(commandBuffer, "PointShadow");
-
-					vk::Viewport pointViewport{ 0.0f, 0.0f,
-						static_cast<float>(k_PointShadowResolution),
-						static_cast<float>(k_PointShadowResolution), 0.0f, 1.0f };
-					commandBuffer.setViewport(0, pointViewport);
+					vk::Viewport shadowViewport{ 0.0f, 0.0f,
+						static_cast<float>(size), static_cast<float>(size), 0.0f, 1.0f };
+					commandBuffer.setViewport(0, shadowViewport);
 					commandBuffer.setScissor(0, vk::Rect2D{ vk::Offset2D{ 0, 0 },
-						vk::Extent2D{ k_PointShadowResolution, k_PointShadowResolution } });
-					commandBuffer.setCullMode(vk::CullModeFlagBits::eBack);
-					commandBuffer.setFrontFace(vk::FrontFace::eClockwise);
-					commandBuffer.setPolygonModeEXT(vk::PolygonMode::eFill);
-					commandBuffer.setLineWidth(1.0f);
-					commandBuffer.setDepthTestEnable(vk::True);
-					commandBuffer.setDepthWriteEnable(vk::True);
+						vk::Extent2D{ size, size } });
 
-					const uint32_t matrixIndex =
-						3 + lightIndex * k_PointShadowFaceCount + face;
 					commandBuffer.pushConstants<uint32_t>(m_PipelineCache->layout(),
 						vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
-						0, matrixIndex);
+						0, cascade);
 					counters.pushConstantCalls++;
 
-					for (const PushedCaster& caster : casters) {
-						const Instance& instance = items[caster.instanceIndex];
-						const Mesh& mesh = m_Meshes[instance.meshId];
-						commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
-							m_PipelineCache->layout(), k_ObjectUboSet, *frame.descriptorSet(),
-							caster.offset);
-						counters.descriptorSetBinds++;
-
-						if (!shadowBuffersBound) {
-							commandBuffer.bindVertexBuffers(0, *m_MeshVertexBuffer.getHandle(), { 0 });
-							commandBuffer.bindIndexBuffer(*m_MeshIndexBuffer.getHandle(), 0,
-								vk::IndexType::eUint32);
-							shadowBuffersBound = true;
-						}
-
-						CoveragePoints::RenderMeshPath.Hit();
-						if (mesh.indexCount > 0) {
-							commandBuffer.drawIndexed(mesh.indexCount, 1, mesh.firstIndex,
-								static_cast<int32_t>(mesh.firstVertex), 0);
-							counters.indexedDraws++;
-							CoveragePoints::RenderIndexed.Hit();
-						}
-						else {
-							commandBuffer.draw(mesh.vertexCount, 1, mesh.firstVertex, 0);
-							counters.nonIndexedDraws++;
-							CoveragePoints::RenderNonIndexed.Hit();
-						}
-						counters.drawnShadow++;
-					}
+					commandBuffer.drawIndexedIndirect(*shadowFrame.commands.getHandle(),
+						static_cast<vk::DeviceSize>(cascade) * viewStride, meshCount,
+						static_cast<uint32_t>(sizeof(vk::DrawIndexedIndirectCommand)));
+					counters.drawnShadow += meshCount;
+					counters.indexedDraws += meshCount;
+					CoveragePoints::RenderMeshPath.Hit();
+					CoveragePoints::RenderIndexed.Hit();
 
 					EndDebugLabel(commandBuffer);
 					commandBuffer.endRendering();
+
+					// 主 pass 要从片元着色器采样这张图,写完才能读。
+					transitionSwapImage(commandBuffer, *shadowImage.getHandle(),
+						vk::ImageLayout::eDepthAttachmentOptimal, vk::ImageLayout::eShaderReadOnlyOptimal,
+						vk::AccessFlagBits::eDepthStencilAttachmentWrite, vk::AccessFlagBits::eShaderRead,
+						vk::PipelineStageFlagBits::eEarlyFragmentTests | vk::PipelineStageFlagBits::eLateFragmentTests,
+						vk::PipelineStageFlagBits::eFragmentShader,
+						vk::ImageAspectFlagBits::eDepth);
 				}
 
-				transitionSwapImage(commandBuffer, *cubeImage.getHandle(),
-					vk::ImageLayout::eDepthAttachmentOptimal, vk::ImageLayout::eShaderReadOnlyOptimal,
-					vk::AccessFlagBits::eDepthStencilAttachmentWrite, vk::AccessFlagBits::eShaderRead,
-					vk::PipelineStageFlagBits::eEarlyFragmentTests | vk::PipelineStageFlagBits::eLateFragmentTests,
-					vk::PipelineStageFlagBits::eFragmentShader,
-					vk::ImageAspectFlagBits::eDepth, k_PointShadowFaceCount);
+				// ---- 点光 cube 阴影:每盏 6 个面 ----
+				for (uint32_t lightIndex = 0; lightIndex < pointLightCount; ++lightIndex) {
+					Image& cubeImage = m_PointShadowImages[lightIndex];
+
+					// 整张 cube 图一次转换 6 层。
+					transitionSwapImage(commandBuffer, *cubeImage.getHandle(),
+						vk::ImageLayout::eUndefined, vk::ImageLayout::eDepthAttachmentOptimal,
+						vk::AccessFlagBits::eNone, vk::AccessFlagBits::eDepthStencilAttachmentWrite,
+						vk::PipelineStageFlagBits::eTopOfPipe,
+						vk::PipelineStageFlagBits::eEarlyFragmentTests | vk::PipelineStageFlagBits::eLateFragmentTests,
+						vk::ImageAspectFlagBits::eDepth, k_PointShadowFaceCount);
+
+					for (uint32_t face = 0; face < k_PointShadowFaceCount; ++face) {
+						const uint32_t view = 3 + lightIndex * k_PointShadowFaceCount + face;
+
+						vk::RenderingAttachmentInfo pointDepth{};
+						pointDepth.imageView = *m_PointShadowFaceViews[lightIndex][face];
+						pointDepth.imageLayout = vk::ImageLayout::eDepthAttachmentOptimal;
+						pointDepth.loadOp = vk::AttachmentLoadOp::eClear;
+						pointDepth.storeOp = vk::AttachmentStoreOp::eStore;
+						pointDepth.clearValue = vk::ClearDepthStencilValue(1.0f, 0);
+
+						vk::RenderingInfo pointRendering{};
+						pointRendering.renderArea = vk::Rect2D{ vk::Offset2D{ 0, 0 },
+							vk::Extent2D{ k_PointShadowResolution, k_PointShadowResolution } };
+						pointRendering.layerCount = 1;
+						pointRendering.colorAttachmentCount = 0;
+						pointRendering.pColorAttachments = nullptr;
+						pointRendering.pDepthAttachment = &pointDepth;
+
+						commandBuffer.beginRendering(pointRendering);
+						const std::string label = "PointShadow_L" + std::to_string(lightIndex) +
+							"_F" + std::to_string(face);
+						BeginDebugLabel(commandBuffer, label.c_str());
+
+						vk::Viewport pointViewport{ 0.0f, 0.0f,
+							static_cast<float>(k_PointShadowResolution),
+							static_cast<float>(k_PointShadowResolution), 0.0f, 1.0f };
+						commandBuffer.setViewport(0, pointViewport);
+						commandBuffer.setScissor(0, vk::Rect2D{ vk::Offset2D{ 0, 0 },
+							vk::Extent2D{ k_PointShadowResolution, k_PointShadowResolution } });
+						commandBuffer.setCullMode(vk::CullModeFlagBits::eBack);
+						commandBuffer.setFrontFace(vk::FrontFace::eClockwise);
+						commandBuffer.setPolygonModeEXT(vk::PolygonMode::eFill);
+						commandBuffer.setLineWidth(1.0f);
+						commandBuffer.setDepthTestEnable(vk::True);
+						commandBuffer.setDepthWriteEnable(vk::True);
+
+						commandBuffer.pushConstants<uint32_t>(m_PipelineCache->layout(),
+							vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
+							0, view);
+						counters.pushConstantCalls++;
+
+						commandBuffer.drawIndexedIndirect(*shadowFrame.commands.getHandle(),
+							static_cast<vk::DeviceSize>(view) * viewStride, meshCount,
+							static_cast<uint32_t>(sizeof(vk::DrawIndexedIndirectCommand)));
+						counters.drawnShadow += meshCount;
+						counters.indexedDraws += meshCount;
+						CoveragePoints::RenderMeshPath.Hit();
+						CoveragePoints::RenderIndexed.Hit();
+
+						EndDebugLabel(commandBuffer);
+						commandBuffer.endRendering();
+					}
+
+					transitionSwapImage(commandBuffer, *cubeImage.getHandle(),
+						vk::ImageLayout::eDepthAttachmentOptimal, vk::ImageLayout::eShaderReadOnlyOptimal,
+						vk::AccessFlagBits::eDepthStencilAttachmentWrite, vk::AccessFlagBits::eShaderRead,
+						vk::PipelineStageFlagBits::eEarlyFragmentTests | vk::PipelineStageFlagBits::eLateFragmentTests,
+						vk::PipelineStageFlagBits::eFragmentShader,
+						vk::ImageAspectFlagBits::eDepth, k_PointShadowFaceCount);
+				}
 			}
+		}
+
+		if (frame.HasTimestamps()) {
+			commandBuffer.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe,
+				*frame.timestampQueryPool(), 1);
 		}
 
 		// ---- GPU-driven 剔除 + finalize:在主 pass 之前写可见列表和间接命令 ----
@@ -2097,6 +2544,11 @@ namespace Fish {
 					vk::BufferCopy{ .srcOffset = 0, .dstOffset = meshCountsBytes, .size = commandBytes });
 				gpuFrame.lastRecordedFrame = m_FrameNumber;
 			}
+		}
+
+		if (frame.HasTimestamps()) {
+			commandBuffer.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe,
+				*frame.timestampQueryPool(), 2);
 		}
 
 		// 主 pass 现在写 16F 离屏图;交换链留给最后的 fxaa pass。
@@ -2231,6 +2683,11 @@ namespace Fish {
 
 		EndDebugLabel(commandBuffer);
 		commandBuffer.endRendering();
+
+		if (frame.HasTimestamps()) {
+			commandBuffer.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe,
+				*frame.timestampQueryPool(), 3);
+		}
 
 		// ---- post pass 1:16F 线性 -> 阈值 + 降采样,写 bloomHalf ----
 		transitionSwapImage(commandBuffer, *postHdr.getHandle(),
@@ -2554,7 +3011,7 @@ namespace Fish {
 
 		if (frame.HasTimestamps()) {
 			commandBuffer.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe,
-				*frame.timestampQueryPool(), 1);
+				*frame.timestampQueryPool(), 4);
 			// 下一轮等过本槽 fence 之后才读得到。
 			frame.SetTimestampPending(true);
 		}
@@ -2615,6 +3072,7 @@ namespace Fish {
 			m_CullReadbackDone = true;
 			m_DeviceContext->device.waitIdle();
 			ValidateCullReadback(frameSlot);
+			ValidateShadowCullReadback(frameSlot);
 		}
 
 		// EndFrame 必须在 present 之后:RenderDoc 的 .rdc 要包含 present 这一步。

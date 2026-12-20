@@ -156,8 +156,7 @@ namespace Fish {
 			cameraPositions.push_back(camera->GetPosition());
 		}
 
-		std::array<ShadowCascadeCamera, 3>   shadowCascades{};
-		std::array<std::vector<uint32_t>, 3> shadowLists;
+		std::array<ShadowCascadeCamera, 3> shadowCascades{};
 
 		const CameraId mainCameraId =
 			s_SceneData->PassCameras[static_cast<size_t>(RenderPass::Main)];
@@ -165,7 +164,6 @@ namespace Fish {
 			const Camera& mainCamera = *s_SceneData->Cameras[mainCameraId];
 			shadowCascades = s_RendererAPI->FitShadowCascades(
 				mainCamera, s_SceneData->CurrentLight.direction, s_SceneData->ShadowSplits);
-			s_RendererAPI->CullShadowCasters(shadowCascades, shadowLists);
 		}
 
 		PointShadowFrameData pointShadow;
@@ -175,11 +173,9 @@ namespace Fish {
 			s_RendererAPI->FitPointLightFaces(s_SceneData->PointLights[i],
 				pointShadow.faceVPs[i]);
 		}
-		s_RendererAPI->CullPointShadowCasters(s_SceneData->PointLights,
-			pointShadow.casterLists);
 
 		s_RendererAPI->DrawFrame(items, s_SceneData->CurrentLight,
-			cameraVPs, cameraPositions, s_SceneData->PassCameras, shadowCascades, shadowLists,
+			cameraVPs, cameraPositions, s_SceneData->PassCameras, shadowCascades,
 			std::exp2(s_SceneData->ExposureEV), s_SceneData->PointLights, pointShadow);
 	}
 

@@ -97,8 +97,10 @@ namespace Fish::Diagnostics {
 			WriteCsvRow(out, {
 				"frame", "warmup", "wall_ns", "wait_fence_ns", "acquire_ns", "record_ns",
 				"submit_ns", "present_ns", "gpu_total_ns",
+				"gpu_shadow_ns", "gpu_main_compute_ns", "gpu_main_pass_ns", "gpu_post_ns",
 				"input_items", "drawn_shadow", "drawn_main", "main_draws", "main_instances",
 				"cull_visible", "cull_culled",
+				"shadow_views", "shadow_cull_visible", "shadow_cull_culled",
 				"indexed_draws", "non_indexed_draws",
 				"skipped_no_shadow", "skipped_invalid_mesh", "batch_count", "batch_draws",
 				"pipeline_binds", "pipeline_switches", "descriptor_binds", "push_constants",
@@ -123,6 +125,10 @@ namespace Fish::Diagnostics {
 				std::to_string(t.submitNs),
 				std::to_string(t.presentNs),
 				std::to_string(t.gpuTotalNs),
+				std::to_string(t.gpuShadowNs),
+				std::to_string(t.gpuMainComputeNs),
+				std::to_string(t.gpuMainPassNs),
+				std::to_string(t.gpuPostNs),
 				std::to_string(c.inputItems),
 				std::to_string(c.drawnShadow),
 				std::to_string(c.drawnMain),
@@ -130,6 +136,9 @@ namespace Fish::Diagnostics {
 				std::to_string(c.mainInstances),
 				std::to_string(c.cullVisible),
 				std::to_string(c.cullCulled),
+				std::to_string(c.shadowViews),
+				std::to_string(c.shadowCullVisible),
+				std::to_string(c.shadowCullCulled),
 				std::to_string(c.indexedDraws),
 				std::to_string(c.nonIndexedDraws),
 				std::to_string(c.skippedNoShadow),
@@ -716,6 +725,10 @@ namespace Fish::Diagnostics {
 		ProfilePlot("Frame/SubmitNs", static_cast<int64_t>(record.timings.submitNs));
 		ProfilePlot("Frame/PresentNs", static_cast<int64_t>(record.timings.presentNs));
 		ProfilePlot("Frame/GpuTotalNs", static_cast<int64_t>(record.timings.gpuTotalNs));
+		ProfilePlot("Frame/GpuShadowNs", static_cast<int64_t>(record.timings.gpuShadowNs));
+		ProfilePlot("Frame/GpuMainComputeNs", static_cast<int64_t>(record.timings.gpuMainComputeNs));
+		ProfilePlot("Frame/GpuMainPassNs", static_cast<int64_t>(record.timings.gpuMainPassNs));
+		ProfilePlot("Frame/GpuPostNs", static_cast<int64_t>(record.timings.gpuPostNs));
 		ProfilePlot("Frame/CpuBusyRatio", record.timings.wallIntervalNs > 0
 			? static_cast<double>(record.timings.CpuBusyNs()) / static_cast<double>(record.timings.wallIntervalNs)
 			: 0.0);
@@ -727,6 +740,9 @@ namespace Fish::Diagnostics {
 		ProfilePlot("Draw/MainInstances", static_cast<int64_t>(record.counters.mainInstances));
 		ProfilePlot("Draw/CullVisible", static_cast<int64_t>(record.counters.cullVisible));
 		ProfilePlot("Draw/CullCulled", static_cast<int64_t>(record.counters.cullCulled));
+		ProfilePlot("Draw/ShadowViews", static_cast<int64_t>(record.counters.shadowViews));
+		ProfilePlot("Draw/ShadowCullVisible", static_cast<int64_t>(record.counters.shadowCullVisible));
+		ProfilePlot("Draw/ShadowCullCulled", static_cast<int64_t>(record.counters.shadowCullCulled));
 		ProfilePlot("Draw/PipelineSwitches", static_cast<int64_t>(record.counters.pipelineSwitches));
 		ProfilePlot("Draw/UploadBytes", static_cast<int64_t>(record.counters.uploadBytes));
 		ProfileFrameMark();

@@ -28,6 +28,10 @@
 namespace Fish {
 	inline constexpr uint32_t k_MaxFramesInFlight = 2;
 
+	// 阴影 view:3 个方向光级联 + k_MaxPointLights 盏点光 x 6 面。主 pass 占 view 0。
+	inline constexpr uint32_t k_MaxShadowViews = 3 + k_MaxPointLights * 6;
+	inline constexpr uint32_t k_MaxCullViews = 1 + k_MaxShadowViews;
+
 	class VulkanRendererAPI : public RendererAPI
 	{
 	public:
@@ -43,7 +47,6 @@ namespace Fish {
 			const std::vector<glm::vec3>& cameraPositions,
 			const std::array<CameraId, k_RenderPassCount>& passCameras,
 			const std::array<ShadowCascadeCamera, 3>& shadowCascades,
-			const std::array<std::vector<uint32_t>, 3>& shadowLists,
 			float exposure,
 			const std::vector<PointLight>& pointLights,
 			const PointShadowFrameData& pointShadow) override;
@@ -131,6 +134,8 @@ namespace Fish {
 		void ComputeFrustumPlanes(const glm::mat4& viewProj);
 		void ConsumeCullReadback(uint32_t frameSlot);
 		void ValidateCullReadback(uint32_t frameSlot);
+		void ConsumeShadowCullReadback(uint32_t frameSlot);
+		void ValidateShadowCullReadback(uint32_t frameSlot);
 		void ReclaimBuffers();
 
 		Diagnostics::SceneSummary BuildSceneSummary() const;
@@ -178,8 +183,29 @@ namespace Fish {
 			vk::raii::DescriptorSet descriptorSet = nullptr;
 		};
 		std::array<GpuDrivenFrame, k_MaxFramesInFlight> m_GpuDrivenFrames{};
+
+		// 阴影 GPU-driven 数据:27 个阴影 view 共用一套按 view 分区的计数/可见列表/命令,
+		// 和主 pass 用同一份 set 3 布局的另一个描述符集(binding 0~3 同一份静态缓冲)。
+		struct GpuShadowDrivenFrame
+		{
+			Buffer                  meshCounts;    // k_MaxShadowViews * meshCount
+			Buffer                  visibleIds;    // k_MaxShadowViews * instanceCount
+			Buffer                  commands;      // k_MaxShadowViews * meshCount 条间接命令
+			Buffer                  frameUbo;      // GpuFrameCullUbo:27 个 view 的平面表
+			void*                   frameUboMapped = nullptr;
+			Buffer                  readback;      // meshCounts(前) + commands(后),异步回读
+			void*                   readbackMapped = nullptr;
+			uint64_t                lastRecordedFrame = 0;
+			uint32_t                lastRecordedViewCount = 0;
+			vk::raii::DescriptorSet descriptorSet = nullptr;
+		};
+		std::array<GpuShadowDrivenFrame, k_MaxFramesInFlight> m_ShadowDrivenFrames{};
+
 		bool m_StaticGpuDataUploaded = false;
 		std::array<glm::vec4, 6> m_CurrentFrustumPlanes{};
+		// 本帧阴影各 view 的 6 个剔除平面(view 0..2 级联,3 + light*6 + face 点光面)。
+		std::array<std::array<glm::vec4, 6>, k_MaxShadowViews> m_ShadowViewPlanes{};
+		uint32_t m_ShadowViewCount = 0;
 		uint64_t m_CullReadbackAtFrame = 0;
 		bool     m_CullReadbackDone = false;
 
@@ -191,6 +217,16 @@ namespace Fish {
 		uint64_t m_LastLoggedCullVisible = ~0ull;
 		uint64_t m_LastLoggedCullCulled = ~0ull;
 		std::vector<uint32_t> m_LastWrittenCullCounts;
+
+		// 阴影异步回读:每 view 可见实例数之和(实例-view 对)与剔除的配对数,滞后 2 帧。
+		bool     m_ShadowCullStatsValid = false;
+		uint64_t m_ShadowCullSourceFrame = 0;
+		uint64_t m_ShadowCullVisiblePairs = 0;
+		uint64_t m_ShadowCullCulledPairs = 0;
+		uint32_t m_ShadowCullViewCount = 0;
+		uint64_t m_LastLoggedShadowVisible = ~0ull;
+		uint64_t m_LastLoggedShadowCulled = ~0ull;
+		std::vector<uint32_t> m_LastWrittenShadowViewCounts;
 
 		// 扩容换下来的旧 buffer 要等用到它的帧跑完再销毁。
 		struct DeferredBuffer

@@ -15,7 +15,7 @@ submit_ns:  vkQueueSubmit
 
 gpu_total_ns:  整帧 GPU 耗时，滞后 2 帧
 包含:
-1. 方向光 3 级级联阴影 pass（shadowLists，3 张深度图）；
+1. 方向光 3 级联阴影 pass（shadowLists，3 张深度图）；
 2. 4 盏点光的 cube 阴影（每盏 6 个面，共 24 次面 pass）；
 3. GPU-driven 段
 4. 主 pass：清屏、53 条间接命令 drawIndexedIndirect、RecordBatches（2D 批）、深度/颜色附件操作、结束时的布局转换；

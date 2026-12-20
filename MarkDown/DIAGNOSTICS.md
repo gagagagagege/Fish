@@ -29,10 +29,13 @@
   captures.json      RenderDoc 抓帧记录(帧号 + .rdc 路径)
   tests.jsonl        每个测试结果一行(JSONL)
   cull_meshes.txt    GPU-driven 每 mesh 可见数(异步回读,分布变化时重写;含 source_frame/visible/culled/mismatches)
+  shadow_cull_views.txt  阴影 GPU-driven 每 view 可见数(异步回读;含 source_frame/view_count/caster_instances/visible_pairs/culled_pairs/mismatches 和 27 行 view 明细)
   artifacts/         截图、diff 图、.rdc 抓帧
 ```
 
 `frames.csv` 的时间单位都是 ns;0 表示这项没测(不是测出来是 0)。GPU-driven 之后多了 `cull_visible`/`cull_culled`（GPU 异步回读,滞后 2 帧;`main_instances` 是 GPU 实际可见数,`input_items` 是提交上限）。
+阴影 GPU-driven 之后多了 `shadow_views`（本帧阴影 view 数 = 3 级联 + 点光数×6）、`shadow_cull_visible`/`shadow_cull_culled`（每 view 可见数之和 / 剔除的实例-view 对，异步回读滞后 2 帧）；`drawn_shadow` 口径改为阴影间接命令数（`shadow_views × 53`）。
+`gpu_shadow_ns` / `gpu_main_compute_ns` / `gpu_main_pass_ns` / `gpu_post_ns` 是帧内 5 个 GPU 时间戳（帧首、阴影段结束、主 pass 剔除 compute 结束、主 pass 结束、帧尾）的差值，用来补 `gpu_total_ns` 没有分 pass 的空白（只在 `gpu_valid=1` 时有意义）。
 
 ## 怎么用
 
@@ -82,7 +85,7 @@ head -5 "$d/frames.csv"    # 每帧原始样本
 | `FS_DIAG_CAPTURE_FRAME=<n>` | 第 n 帧(从 1 开始)请求 RenderDoc 抓帧。没注入进程时记一条 `capture.unavailable` 事件 |
 | `FS_DIAG_SCREENSHOT_FRAME=<n>` | 第 n 帧截一张 BMP 到 `<runId>/artifacts/screenshot_frameNNN.bmp` |
 | `FS_DIAG_SAMPLE_FRAMES=<n>` | 最多保留多少帧原始样本,默认 60000;0 = 不设上限 |
-| `FS_CULL_READBACK_FRAME=<n>` | 第 n 帧做一次同步回读(`waitIdle`),逐 mesh 比对 GPU 与 CPU 参考并把该帧 `main_instances` 改成 GPU 可见数 |
+| `FS_CULL_READBACK_FRAME=<n>` | 第 n 帧做一次同步回读(`waitIdle`),逐 mesh 比对 GPU 与 CPU 参考并把该帧 `main_instances` 改成 GPU 可见数;同时逐 view 逐 mesh 校验阴影剔除(命令字段、visibleIds 合法性/唯一性、castsShadow 过滤) |
 | `FS_ARENA_POSE="x,y,z,yaw,pitch"` | 覆盖 `LayerArena` 默认相机位姿(诊断视角验收用) |
 
 ### 外部工具
@@ -99,6 +102,16 @@ powershell.exe -ExecutionPolicy Bypass -File Tools\install_tools.ps1
 |---|---|---|
 | Tracy Profiler | 0.14.1(必须和 `Fish/vendor/tracy` 的客户端一致) | `Tools/tracy/` |
 | RenderDoc | 1.47,portable zip | `Tools/renderdoc/` |
+| Nsight Graphics | 2026.4.0(MSI,`msiexec /a` 解压) | `Tools/nsight-graphics/host/windows-desktop-nomad-x64/ngfx-ui.exe`、`ngfx.exe` |
+| Nsight Systems | 2026.6.1(MSI,`msiexec /a` 解压) | `Tools/nsight-systems/host-windows-x64/nsys-ui.exe`、`target-windows-x64/nsys.exe` |
+
+Nsight 用于补引擎自研诊断没有的部分:Nsight Graphics 的 GPU Trace 看分 pass 的 GPU 耗时
+(按 debug label 区分 `ShadowPass0/1/2`、`PointShadow_Lx_Fy`、`MainPass`),Nsight Systems 的
+`--trace=vulkan` 时间线看 CPU 录制落在哪些 Vulkan 调用上。
+
+两者是 MSI 管理安装解压的,没有写注册表:Nsight 的 Vulkan 注入 layer 要注册成 implicit layer
+(管理员运行安装目录 host 下的 `LAYER_NGFX_INSTALL.bat` / Nsight Systems 的 Vulkan 扩展注册)
+才能注入 `Playground.exe`。当前未注册,分 pass GPU 耗时暂用引擎内 `gpu_*_ns` 时间戳。
 
 ### Tracy
 

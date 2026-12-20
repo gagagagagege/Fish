@@ -1,0 +1,36 @@
+改动前阴影 pass 还是 CPU 剔除：每帧 23,002 次 draw、CPU 录制 2.17 ms，是很大的 CPU 开销（阴影一共 27 个 view：3 个级联 + 4 盏点光 × 6 个面）
+今天切换到GPU-Culling
+
+1.对于pass的切换的设计
+
+我的第一版想法是:
+阴影部分27次computepass连着做,中间不切换存27组可见性列表,然后按顺序做27个面的阴影pass
+也就是27(computepass)+27(shadowPass)
+后来发现 27 次 cull 可以合并成一段 compute（一次 cull dispatch 覆盖 27 个 view，再一次 finalize dispatch）
+
+最明显的问题就是27个不同的VP在一个shader代码里面如何定位:
+这时候可以用到二维的dispatch,dispatch(a, b, c),a = 157,和主pass一样,b = 27,表明做27次全体实例的剔除,每一次一个索引,能定位到自己的vp（cull 是 dispatch(157, 27, 1)，共 157×27 = 4,239 个 workgroup；finalize 是 dispatch(1, 27, 1)）
+
+2.整体设计定稿
+-点光按面剔除
+-阴影 compute 和主 pass compute 分开两段
+-一次 dispatch 覆盖全部 view
+-set 3 同一布局两个描述符集(复用了主pass的set3布局)
+-每 view 诊断数据收集（异步回读 + 文本文件 + CSV 列）
+-统一 cull.slang / finalize.slang 带 view 维度，主 pass 和阴影复用同一 shader/管线（而不是写两个独立 shader）
+
+3.验证
+见图(验证数据)
+CPU 录制是这次的主要收益(减少了95%)；GPU 上阴影仍占约 3.64 ms（实例-view 对共 17,628 / 270,297：级联 15,628 + 点光面 2,000（同一实例可能出现在多个 view 里）），是下一步阴影/HZB 优化的主要对象
+
+
+
+
+
+
+
+
+
+
+
+
