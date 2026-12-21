@@ -42,12 +42,13 @@ namespace Fish {
         bool         cube = false;   // true 时 layerCount 必须为 6,view 建成 eCube
     };
 
-    // 离屏后处理的目标图:主 pass 写颜色,post pass 采样。mip / layer 固定 1。
+    // 离屏目标图:主 pass 写颜色 / post 采样 / HZB 等。mip 可配,layer 固定 1。
     struct PostMapDesc
     {
         ImageExtent         extent;
         TextureFormat       format = TextureFormat::RGBA16_SFLOAT;
         vk::ImageUsageFlags usage =
             vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled;
+        uint32_t            mipLevels = 1;
     };
 }

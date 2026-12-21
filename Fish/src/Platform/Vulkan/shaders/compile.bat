@@ -10,4 +10,7 @@ D:\Vulkan_SDK\Bin\slangc.exe post_fxaa.slang -target spirv -profile spirv_1_4 -e
 D:\Vulkan_SDK\Bin\slangc.exe compute_test.slang -target spirv -profile spirv_1_4 -emit-spirv-directly -o compute_test.spv
 D:\Vulkan_SDK\Bin\slangc.exe cull.slang -target spirv -profile spirv_1_4 -emit-spirv-directly -o cull.spv
 D:\Vulkan_SDK\Bin\slangc.exe finalize.slang -target spirv -profile spirv_1_4 -emit-spirv-directly -o finalize.spv
+D:\Vulkan_SDK\Bin\slangc.exe hzb_build.slang -target spirv -profile spirv_1_4 -emit-spirv-directly -o hzb_build.spv
+D:\Vulkan_SDK\Bin\slangc.exe hzb_phase1.slang -target spirv -profile spirv_1_4 -emit-spirv-directly -o hzb_phase1.spv
+D:\Vulkan_SDK\Bin\slangc.exe hzb_phase2.slang -target spirv -profile spirv_1_4 -emit-spirv-directly -o hzb_phase2.spv
 pause

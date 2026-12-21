@@ -46,6 +46,16 @@ namespace Fish {
 	// 点光 cube 阴影:4 张 cube 图 + 一个 ClampToEdge 比较采样器。
 	inline constexpr uint32_t k_PointShadowImagesBinding    = 10; // TextureCube<float> pointShadowMaps[4]
 	inline constexpr uint32_t k_PointShadowSamplerBinding   = 11;
+	// HZB 专用 set 4,和材质/阴影贴图分开。
+	inline constexpr uint32_t k_HZBSet                    = 4;
+	inline constexpr uint32_t k_HZBSampledBinding         = 0;   // Texture2D<float> hzb(全 mip 链)
+	inline constexpr uint32_t k_HZBSceneDepthBinding      = 1;   // Texture2D<float> sceneDepth(depth aspect)
+	inline constexpr uint32_t k_HZBSrcBinding             = 2;   // RWTexture2D<float> hzbSrc
+	inline constexpr uint32_t k_HZBDstBinding             = 3;   // RWTexture2D<float> hzbDst
+	inline constexpr uint32_t k_HZBPrevVisibleIdsBinding  = 4;   // StructuredBuffer<uint> 名单 A
+	inline constexpr uint32_t k_HZBPrevMeshCountsBinding  = 5;   // StructuredBuffer<uint> 计数 A
+	inline constexpr uint32_t k_HZBSlotMeshBinding        = 6;   // StructuredBuffer<uint> slot -> meshId
+	inline constexpr uint32_t k_HZBParamsBinding          = 7;   // ConstantBuffer<HzbParams>(dynamic)
 
 	// 两张表的格数上界。实际各取 min(设备 limit, 这个数),见 sampledImageTableSize()
 	// / samplerTableSize()。shader 写的是运行时数组,不带长度 —— 这些数只出现在
@@ -76,6 +86,8 @@ namespace Fish {
 		bool hasLayout() const { return !m_layouts.empty(); }
 
 		vk::raii::DescriptorSet allocateSet(uint32_t set);
+		// 释放一个由 allocateSet 分配的 set,并同步池占用计数(resize 重建 HZB 描述符集用)。
+		void releaseSet(uint32_t set, vk::raii::DescriptorSet& descriptorSet);
 
 		// 两张表各能装几格。layout 的 descriptorCount 和槽位分配器读的是同一个数。
 		// 没登记过 shader 时没有设备可查,直接抛。
@@ -89,6 +101,8 @@ namespace Fish {
 		void writeSampledImages(vk::raii::DescriptorSet& set, uint32_t binding,
 			uint32_t firstElement, const std::vector<vk::DescriptorImageInfo>& infos) const;
 		void writeSamplers(vk::raii::DescriptorSet& set, uint32_t binding,
+			uint32_t firstElement, const std::vector<vk::DescriptorImageInfo>& infos) const;
+		void writeStorageImages(vk::raii::DescriptorSet& set, uint32_t binding,
 			uint32_t firstElement, const std::vector<vk::DescriptorImageInfo>& infos) const;
 
 		// 按 set 号升序的整套 layout。建 pipeline layout 时整份拿去。

@@ -1,0 +1,80 @@
+现在的 GPU 剔除只做视锥剔除（frustum culling，删除视野外的实例）,HZB（Hierarchical Z-Buffer，层级深度缓冲）是遮挡剔除（occlusion culling）
+
+HZB 是什么:
+HZB 是深度缓冲的mip链
+每一层都存上一层纹素2*2的最远深度(为了保守)
+把实例 AABB（轴对齐包围盒）的 8 个角点投影到屏幕,根据矩形大小选 mip 层,和HZB记录的值做比较
+
+实际的剔除策略:
+两阶段剔除:
+两阶段选用的是上一帧大范围宽剔除,加上当前帧精剔除
+整个管线变成了:
+视锥剔除+遮挡粗剔除->
+预深度pass(renderpass,fs不执行)产生当前帧深度图,生成mipmap,组成当前帧HZB->
+二阶段精剔除->
+主pass->
+后处理pass
+
+由于用的全局一份HZB,中间跨帧和同帧内的读写barrier值得注意
+
+用上一帧的hzb,视角转动了怎么办:
+1.视角旋转,不用特殊处理
+世界空间的遮挡关系只取决于眼点位置 ，不取决于相机朝向,上一帧不在屏幕里的不剔除就行了
+2.平移
+根据相机偏移(横向)多少,和物体离遮挡物有多远来算一个偏差值,做保守剔除,或直接定义一个常量
+
+剔除分成两个阶段有什么好处:
+我最初的理解:
+分两阶段剔除在我看来收益就是第一阶段的剔除能让二阶段的剔除遍历的实例更少,但是只因为这个就做两遍真的值得吗
+两阶段里「两遍」真正想省的不是第二阶段，而是深度预 pass 的几何工作量,省掉的是两个贵的renderpass的几何个数
+
+为什么不把屏幕分tile,深度图只对脏tile更新:
+一旦相机转动,整个屏幕都脏,得不偿失(分tile的内存管理和访问代价)
+
+
+
+-------------------------------------------------------------------------------------------------
+computepass和renderpass的时间占比:
+renderpass一般远高于computepass
+
+两阶段剔除和现有主pass的配合和拆分
+compute 不能在 render pass 内(api显式规定)
+
+texture的创建:
+我的问题是
+创建一张texture,定义它的mipmaplevel,用不用在一开始就生成对应层级,能不能创建空的
+创建 VkImage 本质上只是创建一个逻辑定义/资源描述对象，并不等于里面已经有了可用的像素数据,所以定义它的mipmaplevel也只是描述
+我们的HZB各层级的生成在后面的renderpass之后,每一层用了一个dispatch来生成
+
+几种image的布局:
+| `UNDEFINED` | 内容无所谓（会丢弃） | 刚创建/每帧开头要覆盖写的图 |
+
+| `GENERAL` | 任意访问；**storage image 读写必须是它** | HZB build 期间（compute 用 `imageStore` 写、`imageLoad` 读上一级） |
+
+| `SHADER_READ_ONLY_OPTIMAL` | shader 只读采样/load | HZB 建好后给剔除 compute 读；深度图给 HZB build 读 |
+
+| `DEPTH_STENCIL_ATTACHMENT_OPTIMAL` | 深度附件 | 预 pass、主 pass 的深度 |
+
+| `COLOR_ATTACHMENT_OPTIMAL` | 颜色附件 | 主 pass 16F 颜色（现有） |
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

@@ -131,6 +131,11 @@ namespace Fish {
 		void UploadIndices(const uint32_t* indices, uint32_t count, uint32_t firstIndex);
 		void EnsureStaticGpuData();
 		void UploadStaticGpuData();
+		void CreateHZBImage();
+		void CreateHZBDescriptors();
+		void RecordHZBSegment(vk::raii::CommandBuffer& commandBuffer, uint32_t frameSlot,
+			uint32_t imageIndex, const glm::mat4& mainVP, const glm::vec3& mainEye,
+			uint32_t meshCount, uint32_t instanceCount);
 		void ComputeFrustumPlanes(const glm::mat4& viewProj);
 		void ConsumeCullReadback(uint32_t frameSlot);
 		void ValidateCullReadback(uint32_t frameSlot);
@@ -170,17 +175,19 @@ namespace Fish {
 		// 以及各自指向这些 buffer 的 set 3 描述符集。
 		struct GpuDrivenFrame
 		{
+			// 每项两段:HZB 路径下 A 段偏移 0(阶段1/预 pass),B 段偏移一半(阶段2/主 pass)。
 			Buffer                  meshCounts;
 			Buffer                  visibleIds;
 			Buffer                  commands;
 			Buffer                  frameUbo;
 			void*                   frameUboMapped = nullptr;
-			// 异步回读:每帧把 GPU 写的 meshCounts(偏移 0)和 commands(偏移 meshCounts 大小)
-			// 拷到这块 host 可见内存,下一轮复用本槽、等过 fence 之后在 ConsumeCullReadback 里读。
 			Buffer                  readback;
 			void*                   readbackMapped = nullptr;
 			uint64_t                lastRecordedFrame = 0;
+			bool                    lastRecordedHzbOn = false;
+			// descriptorSet = A 段视图;finalDescriptorSet = B 段视图(主 pass 用)。
 			vk::raii::DescriptorSet descriptorSet = nullptr;
+			vk::raii::DescriptorSet finalDescriptorSet = nullptr;
 		};
 		std::array<GpuDrivenFrame, k_MaxFramesInFlight> m_GpuDrivenFrames{};
 
@@ -201,6 +208,34 @@ namespace Fish {
 		};
 		std::array<GpuShadowDrivenFrame, k_MaxFramesInFlight> m_ShadowDrivenFrames{};
 
+		// HZB:全局一张(先单份)图 + 每级 storage view + 描述符集 + 每帧槽参数/计数 A。
+		Buffer                  m_SlotMeshBuffer;
+		std::array<Buffer, k_MaxFramesInFlight> m_HzbParams{};
+		std::array<void*, k_MaxFramesInFlight>  m_HzbParamsMapped{};
+		Image                   m_HzbImage;
+		uint32_t                m_HzbScreenW = 0;
+		uint32_t                m_HzbScreenH = 0;
+		uint32_t                m_HzbBaseW = 0;
+		uint32_t                m_HzbBaseH = 0;
+		uint32_t                m_HzbMipCount = 0;
+		std::vector<vk::raii::ImageView> m_HzbStorageViews;
+		struct HzbBuildSet
+		{
+			uint32_t imageIndex = 0;
+			uint32_t level = 0;
+			vk::raii::DescriptorSet set = nullptr;
+		};
+		std::vector<HzbBuildSet> m_HzbBuildSets;
+		std::array<vk::raii::DescriptorSet, k_MaxFramesInFlight> m_HzbCullSets{ nullptr, nullptr };
+		bool      m_HzbEnabled = true;
+		bool      m_HzbDisablePrev = false;
+		bool      m_HzbDescriptorsCreated = false;
+		bool      m_HzbHasContent = false;
+		bool      m_PrevHzbValid = false;
+		glm::mat4 m_PrevMainVP{ 1.0f };
+		glm::vec3 m_PrevEye{ 0.0f };
+		vk::Extent2D m_PrevHzbExtent{};
+
 		bool m_StaticGpuDataUploaded = false;
 		std::array<glm::vec4, 6> m_CurrentFrustumPlanes{};
 		// 本帧阴影各 view 的 6 个剔除平面(view 0..2 级联,3 + light*6 + face 点光面)。
@@ -214,6 +249,7 @@ namespace Fish {
 		uint64_t m_CullStatsSourceFrame = 0;
 		uint64_t m_CullVisible = 0;
 		uint64_t m_CullCulled = 0;
+		uint64_t m_CullPhase1Visible = 0;
 		uint64_t m_LastLoggedCullVisible = ~0ull;
 		uint64_t m_LastLoggedCullCulled = ~0ull;
 		std::vector<uint32_t> m_LastWrittenCullCounts;
@@ -263,6 +299,9 @@ namespace Fish {
 		Ref<Shader>              m_ShadowShader;
 		Ref<Shader>              m_CullShader;
 		Ref<Shader>              m_FinalizeShader;
+		Ref<Shader>              m_HzbBuildShader;
+		Ref<Shader>              m_HzbPhase1Shader;
+		Ref<Shader>              m_HzbPhase2Shader;
 		Ref<Shader>              m_PostTonemapShader;
 		Ref<Shader>              m_PostFxaaShader;
 		Ref<Shader>              m_PostBloomBrightShader;

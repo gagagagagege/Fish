@@ -275,6 +275,17 @@ namespace Fish {
 		return std::move(sets.front());
 	}
 
+	void DescriptorAllocator::releaseSet(uint32_t set, vk::raii::DescriptorSet& descriptorSet)
+	{
+		if (*descriptorSet == nullptr)
+			return;
+		descriptorSet = nullptr;
+		const uint32_t poolIndex = PoolIndex(set);
+		if (m_allocatedSets[poolIndex] > 0)
+			--m_allocatedSets[poolIndex];
+		RecordPoolUsage();
+	}
+
 	void DescriptorAllocator::RecordPoolUsage() const
 	{
 		uint32_t used = 0;
@@ -324,6 +335,22 @@ namespace Fish {
 			.dstArrayElement = firstElement,
 			.descriptorCount = static_cast<uint32_t>(infos.size()),
 			.descriptorType = vk::DescriptorType::eSampledImage,
+			.pImageInfo = infos.data() };
+		m_context->device.updateDescriptorSets(write, nullptr);
+	}
+
+	void DescriptorAllocator::writeStorageImages(vk::raii::DescriptorSet& set, uint32_t binding,
+		uint32_t firstElement, const std::vector<vk::DescriptorImageInfo>& infos) const
+	{
+		if (infos.empty())
+			return;
+
+		vk::WriteDescriptorSet write{
+			.dstSet = *set,
+			.dstBinding = binding,
+			.dstArrayElement = firstElement,
+			.descriptorCount = static_cast<uint32_t>(infos.size()),
+			.descriptorType = vk::DescriptorType::eStorageImage,
 			.pImageInfo = infos.data() };
 		m_context->device.updateDescriptorSets(write, nullptr);
 	}

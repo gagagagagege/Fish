@@ -209,15 +209,15 @@ struct MeshCullInfo
 
 ---
 
-## 七、开放项
+## 七、开放项（已全部关闭，2026-12-21）
 
-1. **视锥平面来源**：CPU 每帧算 6 个平面上传 96B，还是 cull shader 从 `viewProj` 现推。
-2. **Descriptor set**：新开 set 3；阴影 pass 的 set 3 绑定要用验证层确认。
-3. **SSBO dynamic**：plain SSBO 不走 `eStorageBufferDynamic`；`AsDynamic` 要改。
-4. **Compute 管线形状**：`VulkanShader` 怎么表达 compute 入口；`PipelineCache` 怎么建 compute。
-5. **Feature fallback**：`multiDrawIndirect` / `drawIndirectFirstInstance` 不支持时，断言还是退回 31 次调用。
-6. **`instanceData` 字段**：和 `ObjectUbo` 一样 176B；normalMatrix 注册时算。
-7. **场景调整**：arena 已是主场景；后续只按 GPU-driven 需要调内容，不再换场景。
+1. **视锥平面来源**：已定 —— CPU 每帧从 `viewProj` 按 Gribb-Hartmann 算平面，写进本帧槽 `frameUbo`（112B，同时放 `instanceCount` / `meshCount`）。阴影的 27 个 view 是 3 级联平面 + 24 个点光面 `pointFaceVP` 的平面，CPU 一起填进 `views[28]`（2,704B）。
+2. **Descriptor set**：已定 —— 新开 set 3，同一布局分配两个描述符集，主 set 和阴影 set 只差 binding 4~7 指向各自的 per-frame buffer，binding 0~3 共享静态缓冲；验证层 0。
+3. **SSBO dynamic**：已改 —— `AsDynamic` 只对 UBO 生效，普通 SSBO 不走 `eStorageBufferDynamic`。
+4. **Compute 管线形状**：已定 —— `VulkanShader` 支持 compute 入口解析，`PipelineCache` 建 compute 管线；cull / finalize 统一带 view 维，主 pass 和阴影共用同一份 shader / 管线。
+5. **Feature fallback**：没有 fallback —— `VulkanContext.cpp:122-123` 在 `isDeviceSuitable` 里把 `multiDrawIndirect` / `drawIndirectFirstInstance` 当硬性要求，不支持就判设备不合适，不存在退回 53 次调用的路径。
+6. **`instanceData` 字段**：实际 **192B**（12-15 加了 4B 对齐的 `emissive`，不是 176B）；`normalMatrix` 注册时算；shader 侧显式 `pad0/pad1/pad2` 钉住填充。
+7. **场景调整**：已定 —— arena 是主场景，现为 53 mesh / 10,016 实例（12-15 加点光球 `sphere`，旧值 52 / 10,014 作废）；后续只按 GPU-driven 需要调内容，不再换场景。
 
 ---
 
@@ -349,3 +349,44 @@ struct MeshCullInfo
 - 边界：resize 1600×900→1384×761、最小化/还原、`WM_CLOSE` exit=0，验证层 0，内存 `currentBytes=0 / pendingDestroyBytes=0`，descriptorPool 7/129。
 - Release 25s ×3（`20261220-032447-cdda` / `20261220-032512-93fa` / `20261220-032537-3b5e`）：`record` p50 **0.105 ms**（改前 2.172 ms，-95%）、CPU 忙碌 **3.2%**（48.0%）、`gpu_total` 4.468 ms（4.566）、`gpu_shadow` 3.641 ms（改前 3.704 ms）、`gpu_main_pass` 0.725 ms（不变）、`gpu_post` 0.089 ms、`barriers` 37、hitch 0、验证层 0。
 - 结论：CPU 录制是这次的主要收益；GPU 侧阴影仍占约 3.6 ms（3 级联可见实例 15,628 个 + 点光面 2,000 个，顶点处理量约主 pass 的 4.5 倍），是下一步阴影/HZB 优化的对象。
+
+### HZB 同帧两阶段遮挡剔除（2026-12-21）
+
+**范围**：主 pass 屏幕空间遮挡剔除；`FS_HZB` 默认 ON，`FS_HZB=0` 走原路径对照；
+`FS_HZB_DISABLE_PREV=1` 关闭阶段 1 的上一帧 HZB 测试（只剩阶段 2）。不做动态实例、meshlet、indirect dispatch。
+
+**流程（ON）**：阴影 27 pass 之后：
+1. `hzb_phase1.slang`：一线程一实例，视锥 + 上一帧 HZB 保守遮挡（合并一次 dispatch）→ 名单 A；`finalize.slang` 生成命令 A。
+   - 上一帧 HZB 仅在「上一帧 HZB 有效 + 分辨率一致 + 相机眼点位移 ≤ 1e-4 m（静止/纯旋转）」时启用；
+     平移/首帧/resize 自动退回只做视锥（保守，不误剔）。用上一帧 VP 投影 AABB 8 角点；跨近平面/出屏/贴边保守不剔。
+2. 深度预 pass：`lit` 顶点着色器 + 无片元阶段管线（`PipelineDesc.fragmentModule = nullptr`），只写深度（Clear 1.0 / Store），画名单 A。
+3. `hzb_build.slang`：逐 mip dispatch（8×8 线程/组）；mip0 读深度图 `Texture2D.Load` 2×2 取 max（屏幕外补 1.0）；
+   更高 mip 用 storage view `imageLoad` 读上一级 2×2 取 max、`imageStore` 写当前级；级间 `GENERAL→GENERAL` 内存 barrier。
+4. `hzb_phase2.slang`：一线程一名单 A 槽位（`slotMesh` 映射 mesh），用本帧 HZB 收紧 → 名单 B；`finalize` 生成命令 B。
+   （这里不用 warp 聚合：前缀空洞会让 lane 0 不活跃导致整 warp 丢失；逐线程原子加。）
+5. 主 pass：深度 `loadOp=Load` 复用预 pass 深度，绑 set 3 的 B 描述符集，`drawIndexedIndirect` 从 commands B 段画。
+
+**图像与描述符**：
+- 全局单份 HZB（未做每帧槽）：extent = 半分辨率向上取 2 的幂（1600×900 → 1024×512），mip 级数 = floor(log2(maxDim))+1 = 11，
+  格式 `R32_SFLOAT`，`SAMPLED | STORAGE | TRANSFER_SRC`；一个全链 sampled view + 每级一个 storage view（`baseMipLevel=k, levelCount=1`）。
+  不存深度 level 0（HZB mip k 一个纹素覆盖屏幕 `2^(k+1)` 像素，查询最小升到 mip0）。
+- set 4（HZB 专用）：b0 sampled HZB、b1 sampled 深度图（当前 imageIndex 的 depth aspect view）、b2/b3 storage src/dst、
+  b4 名单 A `visibleIds`、b5 计数 A、b6 `slotMesh`、b7 `HzbParams` dynamic UBO。build 描述符集按 `(imageIndex, mip)` 分配，
+  剔除描述符集按帧槽分配。set 3 的 `meshCounts`/`visibleIds`/`commands` 扩成 A/B 两段（偏移按 256B 对齐），
+  配 `descriptorSet`(A) 与 `finalDescriptorSet`(B)；shadow set 3 不动。
+- HZB 关键 layout/barrier：深度 `Attachment → ShaderReadOnly（build 读）→ Attachment（主 pass）`；
+  HZB `UNDEFINED/ShaderReadOnly → GENERAL（build 前）→ 级间 GENERAL→GENERAL（mip 范围）→ ShaderReadOnly（剔除读）`。
+  barrier 全部精确 stage/access，未用 `ALL_COMMANDS`。
+- 诊断：时间戳 5→8，`frames.csv` 增 `gpu_main_prepass_ns` / `gpu_hzb_build_ns` / `gpu_main_phase2_ns` /
+  `hzb_enabled` / `hzb_phase1_visible` / `hzb_phase1_culled` / `hzb_phase2_culled`；
+  异步回读布局 `[最终 counts][最终 commands][名单 A counts]`；`FS_CULL_READBACK_FRAME` 扩展为回读 HZB 全链、
+  校验各级 max 归约一致，并用 GPU HZB + 当前 VP 做 CPU 参考逐实例比对（static 相机下与配对 B 等价）。
+
+**验收（2026-12-21）**：Debug 验证层 0；5 个位姿 + 旧场景 ON/OFF 截图 MD5 全一致；CPU 参考 `mismatches=0` / `hzbBuildMismatches=0`；
+resize/最小化/还原/`WM_CLOSE` 验证层 0、内存 `currentBytes=0`；Release A/B 见 `baseline/BASELINE.md`「HZB 两阶段遮挡剔除 A/B」：
+- packed 默认：gpuTotal 2.368 → 2.218 ms（-0.150），主 pass 0.361 → 0.139，预 pass 0.063 + build 0.029 + 阶段2 0.008；
+  仅阶段 2 时预 pass 0.267 → 净亏 0.084；说明阶段 1 的上一帧 HZB 宽剔除是转正关键。
+- packed poseA：2.658 → 1.757 ms（-0.901）；arena 默认：4.497 → 3.946 ms（-0.551）。
+
+**未做/后续**：每帧槽 HZB 与跨帧等待量化（需先有上一帧 HZB 的等待时间戳数据）；平移相机 margin（当前平移时阶段 1 直接退回视锥）；
+HZB 压缩/更高精度格式选型；阴影段（仍 1.58 / 3.64 ms）的遮挡优化另议。

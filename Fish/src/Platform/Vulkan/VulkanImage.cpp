@@ -18,6 +18,7 @@ namespace Fish {
 			case TextureFormat::RGBA8_UNORM:   return vk::Format::eR8G8B8A8Unorm;
 			case TextureFormat::R8_UNORM:      return vk::Format::eR8Unorm;
 			case TextureFormat::RGBA16_SFLOAT: return vk::Format::eR16G16B16A16Sfloat;
+			case TextureFormat::R32_SFLOAT:    return vk::Format::eR32Sfloat;
 			}
 			throw std::invalid_argument("unknown TextureFormat");
 		}
@@ -80,7 +81,7 @@ namespace Fish {
 	{
 		// usage 由调用方给,默认就是"主 pass 写、post 读"。mip / layer 固定 1。
 		create(vk::Extent2D{ desc.extent.width, desc.extent.height },
-			ToVkFormat(desc.format), desc.usage, 1, 1, context);
+			ToVkFormat(desc.format), desc.usage, desc.mipLevels, 1, context);
 	}
 
 	// 建图、分配显存、建 view。两边的差异全在参数里,这里不分支。
@@ -149,13 +150,13 @@ namespace Fish {
 
 	vk::raii::ImageView Image::createView(vk::Image const& image, vk::Format format, vk::raii::Device& device,
 		uint32_t levelCount, uint32_t layerCount,
-		vk::ImageViewType viewType, uint32_t baseArrayLayer)
+		vk::ImageViewType viewType, uint32_t baseArrayLayer, uint32_t baseMipLevel)
 	{
 		vk::ImageViewCreateInfo viewInfo{
 			.image = image,
 			.viewType = viewType,
 			.format = format,
-			.subresourceRange = {.aspectMask = AspectOf(format), .baseMipLevel = 0, .levelCount = levelCount,
+			.subresourceRange = {.aspectMask = AspectOf(format), .baseMipLevel = baseMipLevel, .levelCount = levelCount,
 				.baseArrayLayer = baseArrayLayer, .layerCount = layerCount} };
 		return vk::raii::ImageView(device, viewInfo);
 	}

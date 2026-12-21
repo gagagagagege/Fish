@@ -94,8 +94,11 @@ namespace Fish::Diagnostics {
 		uint64_t gpuTotalNs = 0;
 		// 分 pass 的 GPU 时间:同一帧内 5 个 GPU 时间戳的差值,单位 ns。
 		uint64_t gpuShadowNs = 0;      // 帧首 -> 阴影段结束(剔除 compute + 27 个阴影 pass)
-		uint64_t gpuMainComputeNs = 0; // 阴影段结束 -> 主 pass 剔除 compute 结束
-		uint64_t gpuMainPassNs = 0;    // 主 pass compute 结束 -> 主 pass 结束
+		uint64_t gpuMainComputeNs = 0; // 阴影段结束 -> 阶段1(视锥+上一帧HZB)或 OFF 路径主剔除结束
+		uint64_t gpuMainPrepassNs = 0; // 阶段1 结束 -> 深度预 pass 结束(HZB ON)
+		uint64_t gpuHzbBuildNs = 0;    // 深度预 pass 结束 -> HZB build 结束
+		uint64_t gpuMainPhase2Ns = 0;  // HZB build 结束 -> 阶段2 收紧剔除结束
+		uint64_t gpuMainPassNs = 0;    // 阶段2 结束 -> 主 pass 结束
 		uint64_t gpuPostNs = 0;        // 主 pass 结束 -> 帧尾(后处理)
 
 		uint64_t CpuBusyNs() const { return recordNs + submitNs; }
@@ -112,6 +115,10 @@ namespace Fish::Diagnostics {
 		uint64_t mainInstances = 0;  // 主 pass 静态实例实际绘制的实例数(GPU 回读,滞后 k_MaxFramesInFlight 帧;前两帧为 0=未回读到)
 		uint64_t cullVisible = 0;    // GPU 视锥剔除后可见实例数(同上,异步回读)
 		uint64_t cullCulled = 0;     // GPU 视锥剔除的实例数(同上)
+		uint64_t hzbEnabled = 0;     // 本帧是否走 HZB 两阶段路径
+		uint64_t hzbPhase1Visible = 0; // 阶段1(视锥+上一帧HZB)后名单 A 可见数(异步回读)
+		uint64_t hzbPhase1Culled = 0;  // 总实例 - 名单 A
+		uint64_t hzbPhase2Culled = 0;  // 名单 A - 最终可见数(本帧 HZB 收紧掉的)
 		uint64_t shadowViews = 0;    // 本帧阴影 view 数(3 级联 + 点光数 x 6)
 		uint64_t shadowCullVisible = 0; // 阴影每 view 可见实例数之和(实例-view 对,异步回读)
 		uint64_t shadowCullCulled = 0;  // 阴影剔除的实例-view 对数(同上)

@@ -50,9 +50,11 @@ namespace Fish {
 		// aspect 由 format 推:深度格式给 eDepth,其余给 eColor。
 		// 交换链也调这个函数,所以后几个参数有默认值。
 		// viewType=e2D + baseArrayLayer 可以建 cube 的单面 view;eCube 建采样用 cube view。
+		// baseMipLevel 用于 HZB 每级 storage view(levelCount 固定 1)。
 		static vk::raii::ImageView createView(vk::Image const& image, vk::Format format, vk::raii::Device& device,
 			uint32_t levelCount = 1, uint32_t layerCount = 1,
-			vk::ImageViewType viewType = vk::ImageViewType::e2D, uint32_t baseArrayLayer = 0);
+			vk::ImageViewType viewType = vk::ImageViewType::e2D, uint32_t baseArrayLayer = 0,
+			uint32_t baseMipLevel = 0);
 
 		//移动语义--------------
 		Image(const Image&) = delete;

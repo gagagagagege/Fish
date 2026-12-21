@@ -43,6 +43,7 @@ namespace Fish {
 	{
 		//shader能反映顶点layout和描述符layout,所以只判断shader
 		vk::ShaderModule vertexModule   = nullptr;
+		// fragmentModule == nullptr = 只挂顶点阶段(深度预 pass 复用 lit 的 VS)
 		vk::ShaderModule fragmentModule = nullptr;
 		std::string_view vertexEntry    = "vertMain";
 		std::string_view fragmentEntry  = "fragMain";

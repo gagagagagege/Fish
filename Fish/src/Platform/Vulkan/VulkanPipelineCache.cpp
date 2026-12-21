@@ -133,7 +133,8 @@ namespace Fish {
 
 		// 深度-only 的管线(阴影 pass)没有颜色附件。colorFormat 用 eUndefined
 		// 表示这一条;此时 count 必须是 0,不能传一个 Undefined 格式进去。
-		const bool hasColorAttachment = desc.colorFormat != vk::Format::eUndefined;
+		const bool hasFragment = desc.fragmentModule != nullptr;
+		const bool hasColorAttachment = hasFragment && desc.colorFormat != vk::Format::eUndefined;
 
 		// pName 要的是以 '\0' 结尾的 C 串,string_view 不保证。
 		// 拷成 string 只在建新管线时走一次,不在查找路径上。
@@ -142,7 +143,7 @@ namespace Fish {
 
 		vk::PipelineShaderStageCreateInfo shaderStages[] = {
 			{ .stage = vk::ShaderStageFlagBits::eVertex,   .module = desc.vertexModule,   .pName = vertexEntry.c_str() },
-			{ .stage = vk::ShaderStageFlagBits::eFragment, .module = desc.fragmentModule, .pName = fragmentEntry.c_str() }
+			{ .stage = vk::ShaderStageFlagBits::eFragment, .module = hasFragment ? desc.fragmentModule : vk::ShaderModule{}, .pName = fragmentEntry.c_str() }
 		};
 
 		vk::PipelineVertexInputStateCreateInfo vertexInputInfo{};
@@ -217,7 +218,7 @@ namespace Fish {
 
 		vk::GraphicsPipelineCreateInfo pipelineInfo{};
 		pipelineInfo.pNext = &renderingCreateInfo;
-		pipelineInfo.stageCount = 2;
+		pipelineInfo.stageCount = hasFragment ? 2u : 1u;
 		pipelineInfo.pStages = shaderStages;
 		pipelineInfo.pVertexInputState = &vertexInputInfo;
 		pipelineInfo.pInputAssemblyState = &inputAssembly;

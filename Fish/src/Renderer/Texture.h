@@ -11,7 +11,8 @@ namespace Fish {
 		RGBA8_SRGB,
 		RGBA8_UNORM,
 		R8_UNORM,
-		RGBA16_SFLOAT
+		RGBA16_SFLOAT,
+		R32_SFLOAT
 	};
 
 	// 没有这张贴图。和 Vulkan 层的 k_InvalidBindlessIndex 同值,shader 里判 0xFFFFFFFF。
