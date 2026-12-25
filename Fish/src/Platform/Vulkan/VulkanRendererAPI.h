@@ -8,6 +8,7 @@
 #include "Renderer/DrawBatch.h"
 #include "VulkanValidationLayers.h"
 #include "VulkanContext.h"
+#include "Renderer/MeshClustering.h"
 #include "VulkanSwapChain.h"
 #include "VulkanCommandPool.h"
 #include "VulkanDescriptorAllocator.h"
@@ -60,8 +61,10 @@ namespace Fish {
 		virtual void BeginDiagnosticsSession(const std::string& sceneName) override;
 
 		// 顶点/索引追加进大 buffer,返回 mesh 表下标。去重不在这里做 —— loader 先判。
+		// clusters 非空用离线烘焙数据,为空现场按 LOD0 切簇。
 		MeshId CreateMesh(const MeshVertex* vertices, uint32_t vertexCount,
-			const uint32_t* indices, uint32_t indexCount);
+			const uint32_t* indices, uint32_t indexCount,
+			const ClusterizedMeshData* clusters = nullptr);
 
 		struct BindlessTextureIndices
 		{
@@ -125,10 +128,6 @@ namespace Fish {
 		void RecordBatches(vk::raii::CommandBuffer& commandBuffer, const glm::mat4& viewProjection);
 
 		void EnsureMeshCapacity();
-		void EnsureVertexCapacity(uint32_t needed);
-		void EnsureIndexCapacity(uint32_t needed);
-		void UploadVertices(const MeshVertex* vertices, uint32_t count, uint32_t firstVertex);
-		void UploadIndices(const uint32_t* indices, uint32_t count, uint32_t firstIndex);
 		void EnsureStaticGpuData();
 		void UploadStaticGpuData();
 		void CreateHZBImage();
@@ -156,13 +155,25 @@ namespace Fish {
 		std::vector<Mesh> m_Meshes;
 		uint32_t          m_MeshCapacity = 0;
 
-		// 所有 mesh 共用一份顶点/索引缓冲,按 firstVertex / firstIndex 寻址。
-		Buffer   m_MeshVertexBuffer;
-		Buffer   m_MeshIndexBuffer;
-		uint32_t m_VertexCapacity = 0;   // 能装几个顶点
-		uint32_t m_VertexCount    = 0;   // 已经用了几个
-		uint32_t m_IndexCapacity  = 0;
-		uint32_t m_IndexCount     = 0;
+		// cluster 化静态数据:CPU 侧累积全部 mesh 的簇/大 VB/大 IB/legacy 索引,
+		// UploadStaticGpuData 时一次上传。目前旧 VS 路径仍用上面那对 buffer,
+		// 这一步只建数据与 GPU 资源,后续步骤把预 pass/主 pass 切到这些数据上。
+		ClusterizedMeshData m_ClusterData;
+		Buffer   m_ClusterCullBuffer;
+		Buffer   m_ClusterDrawBuffer;
+		Buffer   m_LodInfoBuffer;
+		Buffer   m_ClusterVertexBuffer;
+		Buffer   m_ClusterIndexBuffer;   // u16 局部索引两两打包成 uint32
+		Buffer   m_LegacyIndexBuffer;    // LOD0 legacy u32 索引
+		Buffer   m_MeshClusterInfoBuffer; // 每 mesh: firstCluster/clusterCount/firstLod/lodCount
+		vk::raii::DescriptorSet m_ClusterSet = nullptr;
+		std::array<vk::raii::DescriptorSet, k_MaxFramesInFlight> m_AuxSets{ nullptr, nullptr };
+		Buffer   m_LodStateBuffer;        // 每帧槽一份 per-instance LOD 状态(滞回用)
+		uint32_t m_LodStateStride = 0;    // 每槽字节数(对齐后)
+		float m_MaxLodError = 0.0f;   // 实例世界尺度下的最大 LOD 几何误差(上一帧 HZB 平移路径余量用)
+		bool  m_LodEnabled = true;
+		float m_LodThresholdPx = 1.0f;
+		int   m_LodForceLevel = -1;   // FS_LOD_FORCE=<k>: -1 = 正常选级
 
 		// GPU-driven 静态数据:构建表上传一次。device-local,实例类在
 		// m_DeviceContext 之后声明,先于设备销毁。
@@ -213,12 +224,14 @@ namespace Fish {
 		std::array<Buffer, k_MaxFramesInFlight> m_HzbParams{};
 		std::array<void*, k_MaxFramesInFlight>  m_HzbParamsMapped{};
 		Image                   m_HzbImage;
+		Image                   m_HzbMinImage;
 		uint32_t                m_HzbScreenW = 0;
 		uint32_t                m_HzbScreenH = 0;
 		uint32_t                m_HzbBaseW = 0;
 		uint32_t                m_HzbBaseH = 0;
 		uint32_t                m_HzbMipCount = 0;
 		std::vector<vk::raii::ImageView> m_HzbStorageViews;
+		std::vector<vk::raii::ImageView> m_HzbMinStorageViews;
 		struct HzbBuildSet
 		{
 			uint32_t imageIndex = 0;
@@ -229,6 +242,7 @@ namespace Fish {
 		std::array<vk::raii::DescriptorSet, k_MaxFramesInFlight> m_HzbCullSets{ nullptr, nullptr };
 		bool      m_HzbEnabled = true;
 		bool      m_HzbDisablePrev = false;
+		bool      m_HzbDisablePrevMove = false;   // FS_HZB_PREV_MOVE=0 退回旧的"平移只做视锥"行为
 		bool      m_HzbDescriptorsCreated = false;
 		bool      m_HzbHasContent = false;
 		bool      m_PrevHzbValid = false;
@@ -297,11 +311,17 @@ namespace Fish {
 		std::array<std::vector<vk::raii::ImageView>, k_MaxPointLights> m_PointShadowFaceViews;
 		vk::raii::Sampler        m_PointShadowSampler = nullptr;
 		Ref<Shader>              m_ShadowShader;
+		Ref<Shader>              m_ShadowTaskShader;   // 阴影 pass task(按实例取名单/LOD)
+		Ref<Shader>              m_ShadowMeshShader;   // 阴影 pass mesh(解码 cluster、写阴影深度)
 		Ref<Shader>              m_CullShader;
 		Ref<Shader>              m_FinalizeShader;
 		Ref<Shader>              m_HzbBuildShader;
 		Ref<Shader>              m_HzbPhase1Shader;
 		Ref<Shader>              m_HzbPhase2Shader;
+		Ref<Shader>              m_PrepassTaskShader;   // 深度预 pass:task(实例剔除,写名单 A)
+		Ref<Shader>              m_PrepassMeshShader;   // 深度预 pass:mesh(解码 cluster、写深度)
+		Ref<Shader>              m_MainTaskShader;     // 主 pass task(簇剔除)
+		Ref<Shader>              m_MainMeshShader;     // 主 pass mesh(解码 cluster、输出 lit 属性)
 		Ref<Shader>              m_PostTonemapShader;
 		Ref<Shader>              m_PostFxaaShader;
 		Ref<Shader>              m_PostBloomBrightShader;
@@ -310,6 +330,9 @@ namespace Fish {
 		// 最小计算冒烟测试:只在 FS_COMPUTE_SMOKE_TEST 设置时加载并运行一次。
 		Ref<Shader>              m_ComputeTestShader;
 		bool                     m_ComputeSmokeTest = false;
+		// mesh 管线接入冒烟测试:只在 FS_MESH_SMOKE=1 时加载,主 pass 末尾画一个测试三角形。
+		Ref<Shader>              m_MeshSmokeShader;
+		bool                     m_MeshSmokeTest = false;
 
 		// 离屏后处理目标,每个帧槽一张;swapchain 重建时按新 extent 重建。
 		// 16F 给主 pass 写线性 HDR;UNORM 给 tonemap pass 存手动编码的值。

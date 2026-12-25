@@ -215,14 +215,15 @@ namespace Fish {
 	}
 
 	MeshId Renderer::CreateMesh(const MeshVertex* vertices, uint32_t vertexCount,
-		const uint32_t* indices, uint32_t indexCount)
+		const uint32_t* indices, uint32_t indexCount,
+		const ClusterizedMeshData* clusters)
 	{
 		auto* vulkan = dynamic_cast<VulkanRendererAPI*>(s_RendererAPI);
 		FS_CORE_ASSERT(vulkan, "CreateMesh 需要 Vulkan 后端");
 		if (!vulkan)
 			return k_InvalidMeshId;
 
-		return vulkan->CreateMesh(vertices, vertexCount, indices, indexCount);
+		return vulkan->CreateMesh(vertices, vertexCount, indices, indexCount, clusters);
 	}
 
 	bool Renderer::GetMeshBounds(MeshId id, glm::vec3& outMin, glm::vec3& outMax)

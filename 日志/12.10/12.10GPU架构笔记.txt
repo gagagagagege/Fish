@@ -8,8 +8,16 @@ grid(网格) → workgroup(工作组) → warp(线程束) → lane(执行通道)
 grid:  一个kernel(核函数)的总工作量
 
 workgroup:  Grid 被切分成很多Workgroup。对应 CUDA 里的 Block,一个 Workgroup 会被强制分配到同一个 SM（流式多处理器）上执行,同一个 Workgroup 内的线程，可以共享内存（Shared Memory / LDS），并且可以进行内部同步（Barrier）
+//同一个 Workgroup 内的线程（分布在不同的 Wave 里）要共享数据，通常必须把数据写入 Shared Memory，然后用 barrier() 等待所有线程就位。这会产生高昂的同步开销
 
-warp:  真正的执行单位,NVIDIA32个线程为一个warp,SIMT 机制让GPU直接调度一整个Warp,这 32 个warp必须执行同一条指令
+warp:  真正的执行单位,NVIDIA32个线程为一个warp,SIMT 机制让GPU直接调度一整个Warp,这 32 个线程必须执行同一条指令(分支发散时不同分支串行执行)
+//Wave Intrinsics让同一个 Wave（或 Warp，通常包含 32 或 64 个线程）内的线程能够绕过缓慢的共享内存（Shared Memory）和同步屏障（Barrier），直接进行高速的数据交换和协同计算。
+能做的操作有:
+查询（Query）：获取当前 Wave 的线程数（WaveGetLaneCount）和当前线程在 Wave 中的索引（WaveGetLaneIndex）。
+投票（Vote）：对 Wave 内所有线程的条件进行逻辑判断。例如，WaveActiveAllTrue 判断是否所有线程的条件都为真；WaveActiveAnyTrue 判断是否至少有一个线程为真。
+归约（Reduction）：对 Wave 内所有线程的值进行聚合运算，如求和（WaveActiveSum）、求最大值（WaveActiveMax）等。
+扫描/前缀（Scan/Prefix）：这是并行算法的核心。WavePrefixSum 能计算出当前线程之前所有线程的值的总和。这在实现“流压缩（Stream Compaction）”时至关重要。
+广播/混洗（Broadcast/Shuffle）：允许一个线程读取 Wave 内另一个特定线程的值（WaveReadLaneAt），实现寄存器级别的数据直接传输。
 
 lane:  Thread,单个线程
 

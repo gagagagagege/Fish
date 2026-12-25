@@ -10,12 +10,12 @@ class Playground : public Fish::Application
 public:
 	Playground()
 	{
-		// 默认跑 HZB 场景(1/2/3 格棋子铺满);FS_SCENE=arena 回到原 arena 场景。
+		// 默认跑 1 万实例的高精度棋子 arena(带相机巡游);FS_SCENE=packed 回到旧的 packed HZB 场景。
 		const char* scene = std::getenv("FS_SCENE");
-		if (scene != nullptr && std::strcmp(scene, "arena") == 0)
-			PushLayer(new LayerArena());
-		else
+		if (scene != nullptr && std::strcmp(scene, "packed") == 0)
 			PushLayer(new LayerArenaPacked());
+		else
+			PushLayer(new LayerArena());
 	}
 	~Playground() = default;
 };

@@ -56,6 +56,22 @@ namespace Fish {
 	inline constexpr uint32_t k_HZBPrevMeshCountsBinding  = 5;   // StructuredBuffer<uint> 计数 A
 	inline constexpr uint32_t k_HZBSlotMeshBinding        = 6;   // StructuredBuffer<uint> slot -> meshId
 	inline constexpr uint32_t k_HZBParamsBinding          = 7;   // ConstantBuffer<HzbParams>(dynamic)
+	inline constexpr uint32_t k_HZBMinSampledBinding      = 8;   // Texture2D<float> hzbMin(全 mip 链,阶段 1 平移路径)
+	inline constexpr uint32_t k_HZBMinSrcBinding          = 9;   // RWTexture2D<float> hzbMinSrc(build 用)
+	inline constexpr uint32_t k_HZBMinDstBinding          = 10;  // RWTexture2D<float> hzbMinDst(build 用)
+	inline constexpr uint32_t k_HZBLodStateBinding        = 11;  // RWStructuredBuffer<uint> 每实例上一帧 LOD(滞回状态)
+	// cluster 静态数据,set 5(全局一份,不随帧槽变)。
+	inline constexpr uint32_t k_ClusterSet              = 5;
+	inline constexpr uint32_t k_ClusterCullBinding      = 0;   // StructuredBuffer<ClusterCull>
+	inline constexpr uint32_t k_ClusterDrawBinding      = 1;   // StructuredBuffer<ClusterDraw>
+	inline constexpr uint32_t k_LodInfoBinding          = 2;   // StructuredBuffer<LodInfo>
+	inline constexpr uint32_t k_ClusterVertexBinding    = 3;   // StructuredBuffer<float4> 顶点词(每顶点 2 个 float4)
+	inline constexpr uint32_t k_ClusterIndexBinding     = 4;   // StructuredBuffer<uint> u16 局部索引两两打包
+	inline constexpr uint32_t k_MeshClusterInfoBinding  = 5;   // StructuredBuffer<MeshClusterInfo>
+	// 阴影 mesh pass 用的辅助集:每帧槽 LOD 状态 + 静态 slotMesh。
+	inline constexpr uint32_t k_AuxSet                  = 6;
+	inline constexpr uint32_t k_AuxLodStateBinding      = 0;   // StructuredBuffer/RWStructuredBuffer<uint>
+	inline constexpr uint32_t k_AuxSlotMeshBinding      = 1;   // StructuredBuffer<uint> slot -> meshId
 
 	// 两张表的格数上界。实际各取 min(设备 limit, 这个数),见 sampledImageTableSize()
 	// / samplerTableSize()。shader 写的是运行时数组,不带长度 —— 这些数只出现在

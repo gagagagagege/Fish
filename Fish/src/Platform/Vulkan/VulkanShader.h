@@ -26,6 +26,10 @@ namespace Fish {
 		const ReflectedVertexInput& vertexInput() const { return m_vertexInput; }
 		bool                        isCompute() const { return m_isCompute; }
 		std::string_view            computeEntry() const { return m_computeEntry; }
+		bool                        isMesh() const { return m_isMesh; }
+		std::string_view            meshEntry() const { return m_meshEntry; }
+		bool                        hasTask() const { return m_hasTask; }
+		std::string_view            taskEntry() const { return m_taskEntry; }
 
 	private:
 		std::string            m_name;
@@ -33,6 +37,10 @@ namespace Fish {
 		ReflectedVertexInput   m_vertexInput;
 		bool                   m_isCompute = false;
 		std::string            m_computeEntry;
+		bool                   m_isMesh = false;
+		bool                   m_hasTask = false;
+		std::string            m_meshEntry;
+		std::string            m_taskEntry;
 
 		// 存成 string 而不是 string_view:PipelineDesc 里那两个字段是
 		// string_view,指向的必须是长命的内存。

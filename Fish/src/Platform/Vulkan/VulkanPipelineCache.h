@@ -50,6 +50,12 @@ namespace Fish {
 		// computeModule 非空时走计算管线,上面两个模块和下面的图形字段都不看。
 		vk::ShaderModule computeModule  = nullptr;
 		std::string_view computeEntry   = "compMain";
+		// meshModule 非空时走 task/mesh 图形管线:不用 vertexModule/顶点输入;
+		// taskModule 为空 = 没有 task stage。fragment 可空(深度-only)。
+		vk::ShaderModule taskModule     = nullptr;
+		vk::ShaderModule meshModule     = nullptr;
+		std::string_view taskEntry      = "taskMain";
+		std::string_view meshEntry      = "meshMain";
 
 		uint32_t vertexStride = 0;
 
@@ -89,6 +95,8 @@ namespace Fish {
 			const ReflectedVertexInput& reflectedVertexInput);
 		vk::raii::Pipeline& GetOrCreateCompute(vk::ShaderModule computeModule,
 			std::string_view computeEntry);
+		// mesh 管线没有顶点输入,不需要 reflectedVertexInput。
+		vk::raii::Pipeline& GetOrCreateMesh(const PipelineDesc& desc);
 
 		vk::raii::PipelineLayout& layout() { return m_layout; }
 

@@ -113,9 +113,12 @@ namespace Fish {
             vk::PhysicalDeviceVulkan13Features,
             vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT,
             vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT,
-            vk::PhysicalDeviceDescriptorIndexingFeatures>();
+            vk::PhysicalDeviceDescriptorIndexingFeatures,
+            vk::PhysicalDeviceMeshShaderFeaturesEXT>();
         const vk::PhysicalDeviceDescriptorIndexingFeatures& indexing =
             features.template get<vk::PhysicalDeviceDescriptorIndexingFeatures>();
+        const vk::PhysicalDeviceMeshShaderFeaturesEXT& meshShaderFeatures =
+            features.template get<vk::PhysicalDeviceMeshShaderFeaturesEXT>();
         const vk::PhysicalDeviceFeatures& coreFeatures = features.template get<vk::PhysicalDeviceFeatures2>().features;
         bool supportsRequiredFeatures = coreFeatures.samplerAnisotropy &&
             // GPU-driven:一次提交多条间接命令,且 firstInstance 可以非零
@@ -137,7 +140,10 @@ namespace Fish {
             // 是这一组的标准搭配(单看它是 updateAfterBind 的弱化替代,不是硬要求)。
             indexing.descriptorBindingSampledImageUpdateAfterBind &&
             indexing.descriptorBindingPartiallyBound &&
-            indexing.descriptorBindingUpdateUnusedWhilePending;
+            indexing.descriptorBindingUpdateUnusedWhilePending &&
+            // GPU-driven cluster 剔除:主 pass/预 pass 用 task+mesh shader
+            meshShaderFeatures.meshShader &&
+            meshShaderFeatures.taskShader;
 
         // Return true if the physicalDevice meets all the criteria
         return supportsVulkan1_3 && supportsGraphicsAndPresent && supportsAllRequiredExtensions && supportsRequiredFeatures;
@@ -173,7 +179,7 @@ namespace Fish {
         vk::StructureChain<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan11Features,
             vk::PhysicalDeviceVulkan13Features,
             vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT, vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT,
-            vk::PhysicalDeviceDescriptorIndexingFeatures> featureChain = {
+            vk::PhysicalDeviceDescriptorIndexingFeatures, vk::PhysicalDeviceMeshShaderFeaturesEXT> featureChain = {
             {.features = {.multiDrawIndirect = true,
                           .drawIndirectFirstInstance = true,
                           .samplerAnisotropy = true,
@@ -189,7 +195,8 @@ namespace Fish {
              .descriptorBindingSampledImageUpdateAfterBind = true,
              .descriptorBindingUpdateUnusedWhilePending = true,
              .descriptorBindingPartiallyBound = true,
-             .runtimeDescriptorArray = true}
+             .runtimeDescriptorArray = true},
+            {.taskShader = true, .meshShader = true}                     // vk::PhysicalDeviceMeshShaderFeaturesEXT
         };
 
         // create a logical device

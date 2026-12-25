@@ -23,3 +23,11 @@ Tools/tracy/
 Tools/renderdoc/
 Tools/nsight-graphics/
 Tools/nsight-systems/
+
+# 本地工具缓存
+.claude/
+__pycache__/
+
+# 生成的高精度源模型与离线烘焙产物（用 Tools/gen_chess_meshes_hq.py 与 ClusterCook 生成）
+Playground/assets/models/chess_hq/
+Playground/assets/models/cooked/

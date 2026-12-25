@@ -1,6 +1,7 @@
 #include "fspch.h"
 #include "MeshImporter.h"
 #include "Renderer.h"
+#include "Renderer/MeshClustering.h"
 
 #include "Diagnostics/CoveragePoints.h"
 #include "Diagnostics/Profiler.h"
@@ -106,8 +107,9 @@ namespace Fish {
 		class ImportContext
 		{
 		public:
-			ImportContext(const aiScene& scene, const Ref<Shader>& shader)
-				: m_Scene(scene), m_Shader(shader)
+			ImportContext(const aiScene& scene, const Ref<Shader>& shader,
+				const ClusterizedMeshData* cooked = nullptr, uint64_t cookedHash = 0)
+				: m_Scene(scene), m_Shader(shader), m_Cooked(cooked), m_CookedHash(cookedHash)
 			{}
 
 			SceneInstance Run()
@@ -180,7 +182,8 @@ namespace Fish {
 
 				const MeshId id = Renderer::CreateMesh(vertices.data(),
 					static_cast<uint32_t>(vertices.size()), indices.data(),
-					static_cast<uint32_t>(indices.size()));
+					static_cast<uint32_t>(indices.size()),
+					(m_Cooked != nullptr && hash == m_CookedHash) ? m_Cooked : nullptr);
 				if (id == k_InvalidMeshId)
 					return k_InvalidMeshId;
 
@@ -195,6 +198,8 @@ namespace Fish {
 
 			const aiScene& m_Scene;
 			Ref<Shader>    m_Shader;
+			const ClusterizedMeshData* m_Cooked = nullptr;
+			uint64_t       m_CookedHash = 0;
 
 			// 只活在一次导入里:源下标 -> meshId,内容哈希 -> 候选。
 			std::unordered_map<unsigned int, MeshId>        m_BySource;
@@ -240,6 +245,17 @@ namespace Fish {
 			return {};
 		}
 
-		return ImportContext(*scene, shader).Run();
+		// 离线烘焙文件(存在且源内容哈希一致才用;否则后端会现场按 LOD0 切簇)。
+		ClusterizedMeshData cooked;
+		uint64_t cookedHash = 0;
+		bool hasCooked = false;
+		const std::string cookedPath = CookedPathForSource(path);
+		if (!cookedPath.empty()) {
+			std::string error;
+			if (LoadCookedMesh(cookedPath, cooked, &cookedHash, &error))
+				hasCooked = true;
+		}
+
+		return ImportContext(*scene, shader, hasCooked ? &cooked : nullptr, cookedHash).Run();
 	}
 }

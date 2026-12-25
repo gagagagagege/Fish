@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <random>
 #include <string>
 
@@ -55,14 +56,36 @@ LayerArena::LayerArena()
 	}
 
 	BuildArena();
+	BuildCameraPath();
 
-	m_CameraController.SetPose({ 40.0f, 26.0f, 44.0f }, 0.0f, -28.0f);
-	// 诊断测试用:FS_ARENA_POSE="x,y,z,yaw,pitch" 覆盖默认相机位姿。
-	if (const char* pose = std::getenv("FS_ARENA_POSE")) {
-		float x = 0.0f, y = 0.0f, z = 0.0f, yaw = 0.0f, pitch = 0.0f;
-		if (std::sscanf(pose, "%f,%f,%f,%f,%f", &x, &y, &z, &yaw, &pitch) == 5)
-			m_CameraController.SetPose({ x, y, z }, yaw, pitch);
+	// 相机自动巡游默认开启;FS_ARENA_MOTION=0 或 FS_ARENA_POSE 可固定相机。
+	m_CameraMotion = false;
+	if (const char* motionEnv = std::getenv("FS_ARENA_MOTION")) {
+		m_CameraMotion = (std::strcmp(motionEnv, "0") != 0);
 	}
+	if (const char* speedEnv = std::getenv("FS_ARENA_CAM_SPEED")) {
+		m_CameraSpeed = std::strtof(speedEnv, nullptr);
+		if (!(m_CameraSpeed > 0.0f))
+			m_CameraSpeed = 15.0f;
+	}
+	if (m_CameraMotion) {
+		const glm::vec3 start = EvaluateCameraPosition(0.0f);
+		const glm::vec3 dir = glm::normalize(glm::vec3(0.0f) - start);
+		const float yaw = glm::degrees(std::atan2(dir.x, -dir.z));
+		const float pitch = glm::degrees(std::asin(std::clamp(dir.y, -1.0f, 1.0f)));
+		m_CameraController.SetPose(start, yaw, pitch);
+	}
+	else {
+		m_CameraController.SetPose({ 40.0f, 26.0f, 44.0f }, 0.0f, -28.0f);
+		// 诊断测试用:FS_ARENA_POSE="x,y,z,yaw,pitch" 覆盖默认相机位姿。
+		if (const char* pose = std::getenv("FS_ARENA_POSE")) {
+			float x = 0.0f, y = 0.0f, z = 0.0f, yaw = 0.0f, pitch = 0.0f;
+			if (std::sscanf(pose, "%f,%f,%f,%f,%f", &x, &y, &z, &yaw, &pitch) == 5)
+				m_CameraController.SetPose({ x, y, z }, yaw, pitch);
+		}
+	}
+	if (std::getenv("FS_ARENA_POSE") && std::getenv("FS_ARENA_MOTION") == nullptr)
+		m_CameraMotion = false;
 	m_MainCameraId = Fish::Renderer::AddCamera(m_CameraController.GetCamera());
 	Fish::Renderer::SetPassCamera(Fish::RenderPass::Main, m_MainCameraId);
 	Fish::Renderer::SetLight({ .direction = k_LightDirection, .color = glm::vec3(0.35f) });
@@ -138,6 +161,7 @@ void LayerArena::BuildArena()
 	{
 		Fish::MeshId    mesh;
 		float           baseSize;
+		float           height;
 	};
 	std::vector<Entry> chess;
 	chess.reserve(50);
@@ -153,9 +177,12 @@ void LayerArena::BuildArena()
 	for (int i = 0; i < 50; ++i) {
 		char name[32];
 		std::snprintf(name, sizeof(name), "chess_%02d", i);
-		const Fish::MeshId mesh = LoadMesh("chess", name);
-		if (mesh != Fish::k_InvalidMeshId)
-			chess.push_back({ mesh, meshSize(mesh) });
+		const Fish::MeshId mesh = LoadMesh("chess_hq", name);
+		if (mesh != Fish::k_InvalidMeshId) {
+			glm::vec3 mn(0.0f), mx(0.0f);
+			Fish::Renderer::GetMeshBounds(mesh, mn, mx);
+			chess.push_back({ mesh, meshSize(mesh), mx.y - mn.y });
+		}
 	}
 
 	// 地面:一格棋盘格 = 一个实例格。棋盘贴图每边 8 格。
@@ -312,15 +339,19 @@ void LayerArena::BuildArena()
 	std::shuffle(cells.begin(), cells.end(), rng);
 
 	const size_t occupied = std::min<size_t>(10000, cells.size());
+	m_MinPieceHeight = std::numeric_limits<float>::max();
 	for (size_t i = 0; i < occupied; ++i) {
 		const Cell& cell = cells[i];
 		const float yaw = unit(rng) * 360.0f;
 		const Entry& entry = chess[static_cast<size_t>(rng()) % chess.size()];
 		const float targetMax = 2.0f + 0.52f * unit(rng);
 		const float s = targetMax / std::max(entry.baseSize, 1e-3f);
+		m_MinPieceHeight = std::min(m_MinPieceHeight, entry.height * s);
 		const glm::vec4 color = (unit(rng) < 0.5f) ? k_WhitePiece : k_BlackPiece;
 		Add(entry.mesh, Place({ cell.x, k_GroundY, cell.z }, yaw, s), m_White, color);
 	}
+	if (!(m_MinPieceHeight < 1e30f))
+		m_MinPieceHeight = 2.0f;
 
 	const size_t totalCells = static_cast<size_t>(k_GridCols) * k_GridRows;
 	FS_CORE_INFO("LayerArena: {} instances, {} chess types, {} occupied / {} empty, "
@@ -328,9 +359,163 @@ void LayerArena::BuildArena()
 		Fish::Renderer::GetStaticInstanceCount(), chess.size(), occupied, totalCells - occupied, wallCellCount);
 }
 
+namespace {
+	glm::vec2 CatmullRom(const glm::vec2& p0, const glm::vec2& p1,
+		const glm::vec2& p2, const glm::vec2& p3, float t)
+	{
+		const float t2 = t * t;
+		const float t3 = t2 * t;
+		return 0.5f * ((2.0f * p1) + (-p0 + p2) * t +
+			(2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * t2 +
+			(-p0 + 3.0f * p1 - 3.0f * p2 + p3) * t3);
+	}
+
+	float DistanceOutsideRect(float x, float z, float x0, float z0, float x1, float z1)
+	{
+		const float dx = std::max({ x0 - x, 0.0f, x - x1 });
+		const float dz = std::max({ z0 - z, 0.0f, z - z1 });
+		return std::sqrt(dx * dx + dz * dz);
+	}
+}
+
+void LayerArena::BuildCameraPath()
+{
+	// 顺时针闭合路径:起点西北角,沿外墙内侧(离墙约 10 个棋盘格 = 39m),
+	// 绕过北/南/西三道隔断的自由端(离隔断约 30m),平滑 Catmull-Rom 弧线。
+	// 平面坐标顺序:北(-z) ├→ 东(+x) ↓ 南(+z) ← 西(-x) ↑ 回西北角。
+	const std::vector<glm::vec2> waypoints = {
+		{ -192.0f, -194.0f }, // 起点:西北角内侧
+		{ -180.0f, -193.5f }, { -168.0f, -192.0f }, { -160.15f, -183.0f },
+		{ -160.15f, -130.0f }, { -158.0f, -106.0f }, { -150.0f, -96.0f },
+		{ -142.0f, -95.3f }, { -136.25f, -101.0f }, { -136.25f, -130.0f },
+		{ -136.25f, -170.0f }, { -132.0f, -189.0f }, { -122.0f, -193.5f },
+		// 北边向东:轻微向内弧
+		{ -70.0f, -192.0f }, { 0.0f, -190.5f }, { 70.0f, -191.5f },
+		{ 140.0f, -193.0f }, { 180.0f, -193.5f }, { 192.0f, -186.0f },
+		// 东边向南:轻微向内弧
+		{ 189.0f, -130.0f }, { 187.0f, -40.0f }, { 187.0f, 40.0f },
+		{ 189.0f, 120.0f }, { 192.0f, 183.0f }, { 190.0f, 193.0f },
+		// 南边向西,绕过南隔断(自由端在北侧 z≈85.8)
+		{ 166.0f, 190.0f }, { 164.05f, 180.0f }, { 164.05f, 130.0f },
+		{ 160.0f, 86.0f }, { 152.0f, 76.5f }, { 144.0f, 75.8f },
+		{ 140.15f, 82.0f }, { 140.15f, 140.0f }, { 140.15f, 175.0f },
+		{ 134.0f, 190.0f }, { 122.0f, 193.5f },
+		{ 60.0f, 191.5f }, { -10.0f, 190.5f }, { -80.0f, 191.5f },
+		{ -150.0f, 193.0f }, { -180.0f, 193.5f }, { -192.0f, 186.0f },
+		// 西边向北:轻微向内弧,绕过西隔断(自由端在东侧 x≈-122.85)
+		{ -190.0f, 130.0f }, { -188.0f, 70.0f }, { -187.0f, 30.0f },
+		{ -183.0f, 18.0f }, { -175.0f, 13.9f }, { -150.0f, 13.9f },
+		{ -125.0f, 13.9f }, { -116.0f, 13.0f }, { -112.85f, 5.0f },
+		{ -112.85f, -4.0f }, { -116.0f, -10.0f }, { -125.0f, -10.0f },
+		{ -150.0f, -10.0f }, { -178.0f, -10.0f }, { -188.0f, -16.0f },
+		{ -191.0f, -30.0f }, { -189.0f, -80.0f }, { -187.0f, -130.0f },
+		{ -190.0f, -180.0f }
+	};
+
+	const int subdiv = 24;
+	const size_t count = waypoints.size();
+	m_PathSamples.clear();
+	m_PathSamples.reserve(count * subdiv);
+	for (size_t i = 0; i < count; ++i) {
+		const glm::vec2& p0 = waypoints[(i + count - 1) % count];
+		const glm::vec2& p1 = waypoints[i];
+		const glm::vec2& p2 = waypoints[(i + 1) % count];
+		const glm::vec2& p3 = waypoints[(i + 2) % count];
+		for (int s = 0; s < subdiv; ++s) {
+			const float t = static_cast<float>(s) / static_cast<float>(subdiv);
+			m_PathSamples.push_back(CatmullRom(p0, p1, p2, p3, t));
+		}
+	}
+
+	m_PathCumulative.resize(m_PathSamples.size());
+	float total = 0.0f;
+	for (size_t i = 0; i < m_PathSamples.size(); ++i) {
+		if (i > 0)
+			total += glm::length(m_PathSamples[i] - m_PathSamples[i - 1]);
+		m_PathCumulative[i] = total;
+	}
+	m_PathLength = total > 1.0f ? total : 1.0f;
+
+	// 简单自检:路径点不能进入墙体(外墙/隔断/中央十字),并统计屋顶下的最大高度。
+	constexpr float kOuterMargin = 1.0f;
+	bool insideWall = false;
+	float maxUnderRoof = -1e30f;
+	for (size_t i = 0; i < m_PathSamples.size(); ++i) {
+		const glm::vec2& p = m_PathSamples[i];
+		if (std::abs(p.x) > k_GroundHalfX - kOuterMargin ||
+			std::abs(p.y) > k_GroundHalfZ - kOuterMargin)
+			insideWall = true;
+		// 北隔断、西隔断、南隔断、中央十字(留 1m 余量)
+		if ((std::abs(p.x + 148.2f) < 3.0f && p.y > -234.0f && p.y < -104.0f) ||
+			(std::abs(p.y - 1.95f) < 3.0f && p.x > -232.0f && p.x < -121.0f) ||
+			(std::abs(p.x - 152.1f) < 3.0f && p.y > 84.0f && p.y < 234.0f) ||
+			(std::abs(p.x) < 3.0f && p.y > -79.0f && p.y < 83.0f) ||
+			(std::abs(p.y - 1.95f) < 3.0f && std::abs(p.x) < 81.0f))
+			insideWall = true;
+		const bool underRoof =
+			(p.x >= -235.7f && p.x <= -60.7f && p.y >= -234.0f && p.y <= -105.3f) ||
+			(p.x >= -232.05f && p.x <= -122.85f && p.y >= -85.55f && p.y <= 89.45f);
+		if (underRoof) {
+			const glm::vec3 pos = EvaluateCameraPosition(m_PathCumulative[i]);
+			maxUnderRoof = std::max(maxUnderRoof, pos.y);
+		}
+	}
+	const float roofCap = k_GroundY + 0.75f * 25.2f;
+	FS_CORE_INFO("LayerArena 相机巡游路径: {} 采样点, 周长 {:.1f} m, 最小棋子高度 {:.2f} m, 墙内={}, 屋顶下最高={:.2f} (上限 {:.2f})",
+		m_PathSamples.size(), m_PathLength, m_MinPieceHeight, insideWall ? 1 : 0, maxUnderRoof, roofCap);
+}
+
+glm::vec3 LayerArena::EvaluateCameraPosition(float distance) const
+{
+	const float wrapped = m_PathLength > 0.0f ? std::fmod(distance, m_PathLength) : 0.0f;
+	size_t hi = 1;
+	while (hi < m_PathCumulative.size() && m_PathCumulative[hi] < wrapped)
+		++hi;
+	if (hi >= m_PathSamples.size()) {
+		hi = m_PathSamples.size() - 1;
+	}
+	const size_t lo = hi > 0 ? hi - 1 : 0;
+	const float segStart = m_PathCumulative[lo];
+	const float segEnd = m_PathCumulative[hi];
+	const float t = segEnd > segStart ? (wrapped - segStart) / (segEnd - segStart) : 0.0f;
+	const glm::vec2 p = glm::mix(m_PathSamples[lo], m_PathSamples[hi], t);
+
+	const float lap = m_PathLength > 0.0f ? wrapped / m_PathLength : 0.0f;
+	// 高度:最低 = 离地面半个最小棋子高度;最高:无顶处 3/4 外墙高度,
+	// 屋顶下(北/西隔断屋顶覆盖区)平滑压到 3/4 屋顶高度。
+	const float yMin = k_GroundY + 0.5f * m_MinPieceHeight;
+	const float yMaxOpen = k_GroundY + 0.75f * 50.4f;
+	const float yMaxRoof = k_GroundY + 0.75f * 25.2f;
+	const float roofDistance = std::min(
+		DistanceOutsideRect(p.x, p.y, -235.7f, -234.0f, -60.7f, -105.3f),
+		DistanceOutsideRect(p.x, p.y, -232.05f, -85.55f, -122.85f, 89.45f));
+	const float blend = std::clamp(roofDistance / 25.0f, 0.0f, 1.0f);
+	const float smoothBlend = blend * blend * (3.0f - 2.0f * blend);
+	const float localMax = glm::mix(yMaxRoof, yMaxOpen, smoothBlend);
+	const float vertical = 0.5f * (1.0f - std::cos(lap * 6.28318530718f));
+	const float y = yMin + (localMax - yMin) * vertical;
+	return glm::vec3(p.x, y, p.y);
+}
+
+void LayerArena::UpdateCameraPath(float dt)
+{
+	if (m_PathSamples.empty())
+		return;
+	m_PathTime += dt;
+	const float distance = std::fmod(m_PathTime * m_CameraSpeed, m_PathLength);
+	const glm::vec3 pos = EvaluateCameraPosition(distance);
+	const glm::vec3 center(0.0f, 0.0f, 0.0f);
+	const glm::vec3 dir = glm::normalize(center - pos);
+	const float yaw = glm::degrees(std::atan2(dir.x, -dir.z));
+	const float pitch = glm::degrees(std::asin(std::clamp(dir.y, -1.0f, 1.0f)));
+	m_CameraController.SetPose(pos, yaw, pitch);
+}
+
 void LayerArena::OnUpdate(Fish::Timestep ts)
 {
 	m_CameraController.OnUpdate(ts);
+	if (m_CameraMotion)
+		UpdateCameraPath(ts.GetSeconds());
 
 	Fish::Renderer::SetClearColor({ 0.16f, 0.16f, 0.17f, 1.0f });
 }

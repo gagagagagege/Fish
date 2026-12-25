@@ -153,6 +153,34 @@ namespace Fish {
 		return found;
 	}
 
+	bool ReflectMeshEntries(const std::vector<uint32_t>& spirv,
+		std::string& outMeshEntry, std::string& outTaskEntry)
+	{
+		const ReflectedModule module(spirv);
+		const SpvReflectShaderModule* reflected = module.get();
+
+		bool foundMesh = false;
+		bool foundTask = false;
+		outMeshEntry.clear();
+		outTaskEntry.clear();
+		for (uint32_t i = 0; i < reflected->entry_point_count; ++i) {
+			const SpvReflectEntryPoint& entryPoint = reflected->entry_points[i];
+			if (entryPoint.shader_stage == SPV_REFLECT_SHADER_STAGE_MESH_BIT_EXT) {
+				if (foundMesh)
+					throw std::runtime_error("SPIRV-Reflect: 模块里有多个 mesh 入口点");
+				outMeshEntry = entryPoint.name;
+				foundMesh = true;
+			}
+			else if (entryPoint.shader_stage == SPV_REFLECT_SHADER_STAGE_TASK_BIT_EXT) {
+				if (foundTask)
+					throw std::runtime_error("SPIRV-Reflect: 模块里有多个 task 入口点");
+				outTaskEntry = entryPoint.name;
+				foundTask = true;
+			}
+		}
+		return foundMesh || foundTask;
+	}
+
 	VulkanVertexInput BuildVertexInput(const ReflectedVertexInput& reflected, uint32_t stride)
 	{
 		VulkanVertexInput result;

@@ -13,6 +13,8 @@
 #include <vector>
 
 namespace Fish {
+	struct ClusterizedMeshData;
+
 	class Renderer {
 	public:
 		static void Init(void* nativeWindow);
@@ -50,8 +52,10 @@ namespace Fish {
 		static Ref<Shader>       CreateShader(const std::string& name, const std::string& spvPath);
 
 		// 顶点/索引写进后端的大 buffer,返回 mesh 表里的下标。
+		// clusters 非空时使用离线烘焙的 cluster/LOD 数据;为空则由后端按 LOD0 现场切簇。
 		static MeshId CreateMesh(const MeshVertex* vertices, uint32_t vertexCount,
-			const uint32_t* indices, uint32_t indexCount);
+			const uint32_t* indices, uint32_t indexCount,
+			const ClusterizedMeshData* clusters = nullptr);
 
 		// mesh 的局部空间 AABB。后端不知道时返回 false。
 		static bool GetMeshBounds(MeshId id, glm::vec3& outMin, glm::vec3& outMax);

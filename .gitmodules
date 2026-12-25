@@ -13,3 +13,6 @@
 [submodule "Fish/vendor/assimp"]
 	path = Fish/vendor/assimp
 	url = https://github.com/assimp/assimp.git
+[submodule "Fish/vendor/meshoptimizer"]
+	path = Fish/vendor/meshoptimizer
+	url = https://github.com/zeux/meshoptimizer.git

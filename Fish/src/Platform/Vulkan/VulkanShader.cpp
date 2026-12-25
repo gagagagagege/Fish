@@ -59,8 +59,19 @@ namespace Fish {
 		descriptorAllocator.AddShaderBindings(context, ReflectDescriptorBindings(words).bindings);
 
 		m_isCompute = ReflectComputeEntry(words, m_computeEntry);
-		if (!m_isCompute)
-			m_vertexInput = ReflectVertexInput(words, m_vertexEntry.c_str());
+		if (!m_isCompute) {
+			std::string meshEntry;
+			std::string taskEntry;
+			if (ReflectMeshEntries(words, meshEntry, taskEntry)) {
+				m_isMesh = !meshEntry.empty();
+				m_meshEntry = std::move(meshEntry);
+				m_hasTask = !taskEntry.empty();
+				m_taskEntry = std::move(taskEntry);
+			}
+			else {
+				m_vertexInput = ReflectVertexInput(words, m_vertexEntry.c_str());
+			}
+		}
 
 		m_module = createShaderModule(code, context->device);
 	}

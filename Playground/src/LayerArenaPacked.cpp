@@ -417,6 +417,19 @@ void LayerArenaPacked::OnUpdate(Fish::Timestep ts)
 {
 	m_CameraController.OnUpdate(ts);
 
+	// 诊断用:FS_ARENA_PAN=<米> 让相机绕默认位姿持续平移,测上一帧 HZB 的平移保守剔除。
+	// 用固定帧步长(1/60s)推进,保证按帧号复现相机轨迹,便于截图/A-B 对照。
+	if (const char* panEnv = std::getenv("FS_ARENA_PAN")) {
+		static float panFrames = 0.0f;
+		panFrames += 1.0f;
+		const float panTime = panFrames / 60.0f;
+		const float amp = std::strtof(panEnv, nullptr);
+		const glm::vec3 base(40.0f, 26.0f, 44.0f);
+		const float x = base.x + amp * std::sin(panTime * 0.8f);
+		const float z = base.z + amp * (std::cos(panTime * 0.6f) - 1.0f);
+		m_CameraController.SetPose({ x, base.y, z }, 0.0f, -28.0f);
+	}
+
 	Fish::Renderer::SetClearColor({ 0.16f, 0.16f, 0.17f, 1.0f });
 }
 

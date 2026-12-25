@@ -34,6 +34,7 @@ struct HzbParams {
     float4   currentEye;
     float4   params;   // x=hzbBaseW, y=hzbBaseH, z=mipCount, w 未用
     float4   params2;  // x=instanceCount, y=meshCount, z=screenW, w=screenH
+    float4   params3;  // 阶段 1 平移路径用(像素焦距);阶段 2 未用,保持结构对齐
 };
 
 [[vk::binding(1, 3)]] StructuredBuffer<InstanceBounds> bounds;

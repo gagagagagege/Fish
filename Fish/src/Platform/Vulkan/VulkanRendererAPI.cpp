@@ -29,7 +29,8 @@ namespace Fish {
 		const std::vector<const char*> k_DeviceExtensions = {
 			VK_KHR_SWAPCHAIN_EXTENSION_NAME,
 			VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME,
-			VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME
+			VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME,
+			VK_EXT_MESH_SHADER_EXTENSION_NAME
 		};
 		constexpr uint32_t k_PointShadowResolution = 512;
 		constexpr uint32_t k_CullThreadsPerGroup = 64;
@@ -71,6 +72,16 @@ namespace Fish {
 		static_assert(offsetof(GpuMeshCullInfo, indexCount) == 4, "GpuMeshCullInfo.indexCount 不在 4");
 		static_assert(offsetof(GpuMeshCullInfo, firstIndex) == 8, "GpuMeshCullInfo.firstIndex 不在 8");
 		static_assert(offsetof(GpuMeshCullInfo, vertexOffset) == 12, "GpuMeshCullInfo.vertexOffset 不在 12");
+
+		// 和 prepass.slang 的 MeshClusterInfo 一致。每 mesh 16B。
+		struct GpuMeshClusterInfo
+		{
+			uint32_t firstCluster;
+			uint32_t clusterCount;
+			uint32_t firstLod;
+			uint32_t lodCount;
+		};
+		static_assert(sizeof(GpuMeshClusterInfo) == 16, "GpuMeshClusterInfo 不是 16 字节");
 
 		// 和 cull.slang / finalize.slang 的 GpuFrameCullUbo 逐字节一致。
 		// 主 pass 用 views[0] + viewCount=1;阴影用 views[0..26] + castersOnly=1。
@@ -119,10 +130,12 @@ namespace Fish {
 			alignas(16) glm::vec4 currentEye;
 			alignas(16) glm::vec4 params;   // x=hzbBaseW, y=hzbBaseH, z=mipCount, w=flags
 			alignas(16) glm::vec4 params2;  // x=instanceCount, y=meshCount, z=screenW, w=screenH
+			alignas(16) glm::vec4 params3;  // x=上一帧投影像素焦距;阶段 1 平移路径用
 		};
-		static_assert(sizeof(HzbParams) == 192, "HzbParams 不是 192 字节");
+		static_assert(sizeof(HzbParams) == 208, "HzbParams 不是 208 字节");
 		static_assert(offsetof(HzbParams, params) == 160, "HzbParams.params 偏移不对");
 		static_assert(offsetof(HzbParams, params2) == 176, "HzbParams.params2 偏移不对");
+		static_assert(offsetof(HzbParams, params3) == 192, "HzbParams.params3 偏移不对");
 
 		// storage buffer 描述符偏移必须是 minStorageBufferOffsetAlignment 的倍数(本机 16),
 		// 统一按 256 对齐,顺便让每段起点落在缓存行边界。
@@ -321,6 +334,10 @@ namespace Fish {
 		// 分配之前建 —— 它声明的 set 0 UBO 要进 layout。
 		m_ShadowShader = std::make_shared<VulkanShader>(m_DeviceContext.get(),
 			m_DescriptorAllocator, "Shadow", "Fish/src/Platform/Vulkan/shaders/shadow.spv");
+		m_ShadowTaskShader = std::make_shared<VulkanShader>(m_DeviceContext.get(),
+			m_DescriptorAllocator, "ShadowTask", "Fish/src/Platform/Vulkan/shaders/shadow_task.spv");
+		m_ShadowMeshShader = std::make_shared<VulkanShader>(m_DeviceContext.get(),
+			m_DescriptorAllocator, "ShadowMesh", "Fish/src/Platform/Vulkan/shaders/shadow_mesh.spv");
 
 		// 四个 post pass 各一个 shader,片元入口都叫 fragMain。
 		m_PostTonemapShader = std::make_shared<VulkanShader>(m_DeviceContext.get(),
@@ -346,6 +363,14 @@ namespace Fish {
 			m_DescriptorAllocator, "HzbPhase1", "Fish/src/Platform/Vulkan/shaders/hzb_phase1.spv");
 		m_HzbPhase2Shader = std::make_shared<VulkanShader>(m_DeviceContext.get(),
 			m_DescriptorAllocator, "HzbPhase2", "Fish/src/Platform/Vulkan/shaders/hzb_phase2.spv");
+		m_PrepassTaskShader = std::make_shared<VulkanShader>(m_DeviceContext.get(),
+			m_DescriptorAllocator, "PrepassTask", "Fish/src/Platform/Vulkan/shaders/prepass_task.spv");
+		m_PrepassMeshShader = std::make_shared<VulkanShader>(m_DeviceContext.get(),
+			m_DescriptorAllocator, "PrepassMesh", "Fish/src/Platform/Vulkan/shaders/prepass_mesh.spv");
+		m_MainTaskShader = std::make_shared<VulkanShader>(m_DeviceContext.get(),
+			m_DescriptorAllocator, "MainTask", "Fish/src/Platform/Vulkan/shaders/main_task.spv");
+		m_MainMeshShader = std::make_shared<VulkanShader>(m_DeviceContext.get(),
+			m_DescriptorAllocator, "MainMesh", "Fish/src/Platform/Vulkan/shaders/main_mesh.spv");
 
 		// 最小计算冒烟测试:只有显式设置环境变量才加载测试 shader,平时不走这段。
 		// 必须在第一次 EnsureRenderState 之前建好,set 3 的 SSBO 绑定才会进 layout。
@@ -353,6 +378,16 @@ namespace Fish {
 			m_ComputeTestShader = std::make_shared<VulkanShader>(m_DeviceContext.get(),
 				m_DescriptorAllocator, "ComputeTest", "Fish/src/Platform/Vulkan/shaders/compute_test.spv");
 			m_ComputeSmokeTest = true;
+		}
+
+		// mesh 管线冒烟测试:只有 FS_MESH_SMOKE=1 才加载,同样要在第一次
+		// EnsureRenderState 之前建好(它声明了 set 3 binding 0 的 mesh stage 使用位)。
+		if (const char* meshSmokeEnv = std::getenv("FS_MESH_SMOKE")) {
+			if (std::strcmp(meshSmokeEnv, "0") != 0) {
+				m_MeshSmokeShader = std::make_shared<VulkanShader>(m_DeviceContext.get(),
+					m_DescriptorAllocator, "MeshSmoke", "Fish/src/Platform/Vulkan/shaders/mesh_smoke.spv");
+				m_MeshSmokeTest = true;
+			}
 		}
 
 		// 批的顶点缓冲每帧槽一份,槽数跟着帧在飞数走。真正的 Buffer 推迟到
@@ -372,6 +407,24 @@ namespace Fish {
 		if (const char* prevEnv = std::getenv("FS_HZB_DISABLE_PREV")) {
 			m_HzbDisablePrev = (std::strcmp(prevEnv, "0") != 0);
 		}
+		if (const char* moveEnv = std::getenv("FS_HZB_PREV_MOVE")) {
+			m_HzbDisablePrevMove = (std::strcmp(moveEnv, "0") == 0);
+		}
+		// LOD 开关/阈值:FS_LOD=0 强制 LOD0(对照),FS_LOD_BIAS=<px> 调阈值(默认 2px)。
+		m_LodEnabled = true;
+		if (const char* lodEnv = std::getenv("FS_LOD")) {
+			m_LodEnabled = (std::strcmp(lodEnv, "0") != 0);
+		}
+		if (const char* biasEnv = std::getenv("FS_LOD_BIAS")) {
+			m_LodThresholdPx = std::strtof(biasEnv, nullptr);
+		}
+		if (const char* forceEnv = std::getenv("FS_LOD_FORCE")) {
+			m_LodForceLevel = std::atoi(forceEnv);
+			if (m_LodForceLevel < 0)
+				m_LodForceLevel = -1;
+		}
+		if (!(m_LodThresholdPx > 0.0f))
+			m_LodThresholdPx = 1.0f;
 		if (m_HzbEnabled)
 			CreateHZBImage();
 
@@ -790,101 +843,11 @@ namespace Fish {
 		m_MeshCapacity = capacity;
 	}
 
-	void VulkanRendererAPI::EnsureVertexCapacity(uint32_t needed)
-	{
-		if (needed <= m_VertexCapacity)
-			return;
-
-		const uint32_t capacity = std::max(needed,
-			std::max(k_InitialMeshVertices, m_VertexCapacity * 3 / 2));
-
-		Buffer newBuffer(static_cast<vk::DeviceSize>(capacity) * k_MeshVertexStride,
-			vk::BufferUsageFlagBits::eVertexBuffer |
-			vk::BufferUsageFlagBits::eTransferSrc |
-			vk::BufferUsageFlagBits::eTransferDst,
-			vk::MemoryPropertyFlagBits::eDeviceLocal,
-			m_DeviceContext.get());
-
-		// 旧 buffer 可能还被在飞的帧引用,交进延迟队列,等帧号过两帧再销毁。
-		if (m_VertexCapacity > 0) {
-			const vk::DeviceSize oldBytes =
-				static_cast<vk::DeviceSize>(m_VertexCapacity) * k_MeshVertexStride;
-			newBuffer.copyBuffer(m_MeshVertexBuffer.getHandle(), 0, 0, oldBytes, m_TransientPool);
-			m_DeferredBuffers.push_back(DeferredBuffer{
-				.buffer = std::move(m_MeshVertexBuffer), .frame = m_FrameNumber });
-		}
-
-		m_MeshVertexBuffer = std::move(newBuffer);
-		m_VertexCapacity = capacity;
-
-		Diagnostics::CoveragePoints::BufferGrow.Hit();
-		Diagnostics::Session::Get().Counters().bufferReallocations++;
-	}
-
-	void VulkanRendererAPI::EnsureIndexCapacity(uint32_t needed)
-	{
-		if (needed <= m_IndexCapacity)
-			return;
-
-		const uint32_t capacity = std::max(needed,
-			std::max(k_InitialMeshIndices, m_IndexCapacity * 3 / 2));
-
-		Buffer newBuffer(static_cast<vk::DeviceSize>(capacity) * sizeof(uint32_t),
-			vk::BufferUsageFlagBits::eIndexBuffer |
-			vk::BufferUsageFlagBits::eTransferSrc |
-			vk::BufferUsageFlagBits::eTransferDst,
-			vk::MemoryPropertyFlagBits::eDeviceLocal,
-			m_DeviceContext.get());
-
-		if (m_IndexCapacity > 0) {
-			const vk::DeviceSize oldBytes =
-				static_cast<vk::DeviceSize>(m_IndexCapacity) * sizeof(uint32_t);
-			newBuffer.copyBuffer(m_MeshIndexBuffer.getHandle(), 0, 0, oldBytes, m_TransientPool);
-			m_DeferredBuffers.push_back(DeferredBuffer{
-				.buffer = std::move(m_MeshIndexBuffer), .frame = m_FrameNumber });
-		}
-
-		m_MeshIndexBuffer = std::move(newBuffer);
-		m_IndexCapacity = capacity;
-
-		Diagnostics::CoveragePoints::BufferGrow.Hit();
-		Diagnostics::Session::Get().Counters().bufferReallocations++;
-	}
-
-	void VulkanRendererAPI::UploadVertices(const MeshVertex* vertices, uint32_t count, uint32_t firstVertex)
-	{
-		const vk::DeviceSize bytes = static_cast<vk::DeviceSize>(count) * sizeof(MeshVertex);
-
-		Buffer staging(bytes, vk::BufferUsageFlagBits::eTransferSrc,
-			vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
-			m_DeviceContext.get());
-
-		memcpy(staging.map(0, bytes), vertices, static_cast<size_t>(bytes));
-		staging.unmap();
-
-		m_MeshVertexBuffer.copyBuffer(staging.getHandle(), 0,
-			static_cast<vk::DeviceSize>(firstVertex) * k_MeshVertexStride, bytes, m_TransientPool);
-	}
-
-	void VulkanRendererAPI::UploadIndices(const uint32_t* indices, uint32_t count, uint32_t firstIndex)
-	{
-		const vk::DeviceSize bytes = static_cast<vk::DeviceSize>(count) * sizeof(uint32_t);
-
-		Buffer staging(bytes, vk::BufferUsageFlagBits::eTransferSrc,
-			vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
-			m_DeviceContext.get());
-
-		memcpy(staging.map(0, bytes), indices, static_cast<size_t>(bytes));
-		staging.unmap();
-
-		m_MeshIndexBuffer.copyBuffer(staging.getHandle(), 0,
-			static_cast<vk::DeviceSize>(firstIndex) * sizeof(uint32_t), bytes, m_TransientPool);
-	}
-
 	void VulkanRendererAPI::CreateHZBImage()
 	{
 		// 先释放旧的 view / 图(设备在调用点已 idle:初始化或 swapchain recreate 内部 waitIdle)。
 		m_HzbStorageViews.clear();
+		m_HzbMinStorageViews.clear();
 		for (HzbBuildSet& entry : m_HzbBuildSets)
 			m_DescriptorAllocator.releaseSet(k_HZBSet, entry.set);
 		m_HzbBuildSets.clear();
@@ -894,6 +857,7 @@ namespace Fish {
 		m_HzbHasContent = false;
 		m_PrevHzbValid = false;
 		m_HzbImage = Image();
+		m_HzbMinImage = Image();
 
 		const vk::Extent2D extent = m_SwapChain.extent();
 		m_HzbScreenW = extent.width;
@@ -918,10 +882,21 @@ namespace Fish {
 			.usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage |
 				vk::ImageUsageFlagBits::eTransferSrc,
 			.mipLevels = m_HzbMipCount }, m_DeviceContext.get());
+		// min-HZB:与 max 链同尺寸同 mip,给相机平移动态保守剔除用(存每块最近深度)。
+		m_HzbMinImage = Image(PostMapDesc{
+			.extent = ImageExtent{ m_HzbBaseW, m_HzbBaseH },
+			.format = TextureFormat::R32_SFLOAT,
+			.usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage |
+				vk::ImageUsageFlagBits::eTransferSrc,
+			.mipLevels = m_HzbMipCount }, m_DeviceContext.get());
 		m_HzbStorageViews.reserve(m_HzbMipCount);
+		m_HzbMinStorageViews.reserve(m_HzbMipCount);
 		for (uint32_t k = 0; k < m_HzbMipCount; ++k) {
 			m_HzbStorageViews.emplace_back(Image::createView(
 				*m_HzbImage.getHandle(), format, m_DeviceContext->device,
+				1, 1, vk::ImageViewType::e2D, 0, k));
+			m_HzbMinStorageViews.emplace_back(Image::createView(
+				*m_HzbMinImage.getHandle(), format, m_DeviceContext->device,
 				1, 1, vk::ImageViewType::e2D, 0, k));
 		}
 	}
@@ -930,7 +905,8 @@ namespace Fish {
 	{
 		if (m_HzbDescriptorsCreated || !m_HzbEnabled)
 			return;
-		if (*m_HzbImage.getHandle() == nullptr || m_HzbStorageViews.empty())
+		if (*m_HzbImage.getHandle() == nullptr || m_HzbStorageViews.empty() ||
+			*m_HzbMinImage.getHandle() == nullptr || m_HzbMinStorageViews.empty())
 			return;
 		if (*m_SlotMeshBuffer.getHandle() == nullptr)
 			return;
@@ -946,6 +922,12 @@ namespace Fish {
 			.imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal };
 		const vk::DescriptorImageInfo hzbStorage0Info{
 			.imageView = *m_HzbStorageViews[0],
+			.imageLayout = vk::ImageLayout::eGeneral };
+		const vk::DescriptorImageInfo hzbMinSampledInfo{
+			.imageView = *m_HzbMinImage.getView(),
+			.imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal };
+		const vk::DescriptorImageInfo hzbMinStorage0Info{
+			.imageView = *m_HzbMinStorageViews[0],
 			.imageLayout = vk::ImageLayout::eGeneral };
 		const vk::DescriptorImageInfo dummyDepthInfo{
 			.imageView = *m_SwapChain.depthView(0),
@@ -976,7 +958,16 @@ namespace Fish {
 					.imageLayout = vk::ImageLayout::eGeneral };
 				m_DescriptorAllocator.writeStorageImages(entry.set, k_HZBSrcBinding, 0, { srcInfo });
 				m_DescriptorAllocator.writeStorageImages(entry.set, k_HZBDstBinding, 0, { dstInfo });
+				const vk::DescriptorImageInfo minSrcInfo{
+					.imageView = *m_HzbMinStorageViews[level == 0 ? 0 : level - 1],
+					.imageLayout = vk::ImageLayout::eGeneral };
+				const vk::DescriptorImageInfo minDstInfo{
+					.imageView = *m_HzbMinStorageViews[level],
+					.imageLayout = vk::ImageLayout::eGeneral };
+				m_DescriptorAllocator.writeStorageImages(entry.set, k_HZBMinSrcBinding, 0, { minSrcInfo });
+				m_DescriptorAllocator.writeStorageImages(entry.set, k_HZBMinDstBinding, 0, { minDstInfo });
 				// build shader 不用后面几个 binding,写合法的占位值避免未初始化。
+				m_DescriptorAllocator.writeSampledImages(entry.set, k_HZBMinSampledBinding, 0, { hzbMinSampledInfo });
 				GpuDrivenFrame& dummy = m_GpuDrivenFrames[0];
 				m_DescriptorAllocator.writeStorageBuffer(entry.set, k_HZBPrevVisibleIdsBinding,
 					vk::DescriptorBufferInfo{ .buffer = *dummy.visibleIds.getHandle(), .offset = 0, .range = visibleBytes });
@@ -985,6 +976,8 @@ namespace Fish {
 				m_DescriptorAllocator.writeStorageBuffer(entry.set, k_HZBSlotMeshBinding, slotMeshInfo);
 				m_DescriptorAllocator.writeUniformBuffer(entry.set, k_HZBParamsBinding,
 					vk::DescriptorBufferInfo{ .buffer = *m_HzbParams[0].getHandle(), .offset = 0, .range = paramsBytes });
+				m_DescriptorAllocator.writeStorageBuffer(entry.set, k_HZBLodStateBinding,
+					vk::DescriptorBufferInfo{ .buffer = *m_LodStateBuffer.getHandle(), .offset = 0, .range = visibleBytes });
 				m_HzbBuildSets.push_back(std::move(entry));
 			}
 		}
@@ -997,6 +990,9 @@ namespace Fish {
 			m_DescriptorAllocator.writeSampledImages(set, k_HZBSceneDepthBinding, 0, { dummyDepthInfo });
 			m_DescriptorAllocator.writeStorageImages(set, k_HZBSrcBinding, 0, { hzbStorage0Info });
 			m_DescriptorAllocator.writeStorageImages(set, k_HZBDstBinding, 0, { hzbStorage0Info });
+			m_DescriptorAllocator.writeSampledImages(set, k_HZBMinSampledBinding, 0, { hzbMinSampledInfo });
+			m_DescriptorAllocator.writeStorageImages(set, k_HZBMinSrcBinding, 0, { hzbMinStorage0Info });
+			m_DescriptorAllocator.writeStorageImages(set, k_HZBMinDstBinding, 0, { hzbMinStorage0Info });
 			m_DescriptorAllocator.writeStorageBuffer(set, k_HZBPrevVisibleIdsBinding,
 				vk::DescriptorBufferInfo{ .buffer = *frame.visibleIds.getHandle(), .offset = 0, .range = visibleBytes });
 			m_DescriptorAllocator.writeStorageBuffer(set, k_HZBPrevMeshCountsBinding,
@@ -1004,6 +1000,9 @@ namespace Fish {
 			m_DescriptorAllocator.writeStorageBuffer(set, k_HZBSlotMeshBinding, slotMeshInfo);
 			m_DescriptorAllocator.writeUniformBuffer(set, k_HZBParamsBinding,
 				vk::DescriptorBufferInfo{ .buffer = *m_HzbParams[slot].getHandle(), .offset = 0, .range = paramsBytes });
+			m_DescriptorAllocator.writeStorageBuffer(set, k_HZBLodStateBinding,
+				vk::DescriptorBufferInfo{ .buffer = *m_LodStateBuffer.getHandle(),
+					.offset = static_cast<vk::DeviceSize>(slot) * m_LodStateStride, .range = visibleBytes });
 			m_HzbCullSets[slot] = std::move(set);
 		}
 		m_HzbDescriptorsCreated = true;
@@ -1137,6 +1136,131 @@ namespace Fish {
 		m_SlotMeshBuffer = Buffer::createDeviceLocal(slotMesh.data(), slotMeshBytes,
 			vk::BufferUsageFlagBits::eStorageBuffer,
 			m_DeviceContext.get(), m_TransientPool);
+
+		// ---- cluster 化静态数据:簇表 / LOD 表 / 按簇排列的大 VB/IB / legacy 索引 ----
+		if (!m_ClusterData.Empty()) {
+			const vk::DeviceSize cullBytes =
+				static_cast<vk::DeviceSize>(m_ClusterData.clustersCull.size()) * sizeof(ClusterCull);
+			m_ClusterCullBuffer = Buffer::createDeviceLocal(m_ClusterData.clustersCull.data(), cullBytes,
+				vk::BufferUsageFlagBits::eStorageBuffer,
+				m_DeviceContext.get(), m_TransientPool);
+
+			const vk::DeviceSize drawBytes =
+				static_cast<vk::DeviceSize>(m_ClusterData.clustersDraw.size()) * sizeof(ClusterDraw);
+			m_ClusterDrawBuffer = Buffer::createDeviceLocal(m_ClusterData.clustersDraw.data(), drawBytes,
+				vk::BufferUsageFlagBits::eStorageBuffer,
+				m_DeviceContext.get(), m_TransientPool);
+
+			const vk::DeviceSize lodBytes =
+				static_cast<vk::DeviceSize>(m_ClusterData.lods.size()) * sizeof(LodInfo);
+			m_LodInfoBuffer = Buffer::createDeviceLocal(m_ClusterData.lods.data(), lodBytes,
+				vk::BufferUsageFlagBits::eStorageBuffer,
+				m_DeviceContext.get(), m_TransientPool);
+
+			const vk::DeviceSize clusterVbBytes =
+				static_cast<vk::DeviceSize>(m_ClusterData.vertices.size()) * sizeof(MeshVertex);
+			m_ClusterVertexBuffer = Buffer::createDeviceLocal(m_ClusterData.vertices.data(), clusterVbBytes,
+				vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eVertexBuffer,
+				m_DeviceContext.get(), m_TransientPool);
+
+			std::vector<uint32_t> packedIndices((m_ClusterData.indices.size() + 1) / 2, 0u);
+			for (size_t i = 0; i < m_ClusterData.indices.size(); ++i)
+				packedIndices[i / 2] |= static_cast<uint32_t>(m_ClusterData.indices[i]) << ((i & 1) ? 16 : 0);
+			const vk::DeviceSize clusterIbBytes =
+				static_cast<vk::DeviceSize>(packedIndices.size()) * sizeof(uint32_t);
+			m_ClusterIndexBuffer = Buffer::createDeviceLocal(packedIndices.data(), clusterIbBytes,
+				vk::BufferUsageFlagBits::eStorageBuffer,
+				m_DeviceContext.get(), m_TransientPool);
+
+			if (!m_ClusterData.legacyIndices.empty()) {
+				const vk::DeviceSize legacyBytes =
+					static_cast<vk::DeviceSize>(m_ClusterData.legacyIndices.size()) * sizeof(uint32_t);
+				m_LegacyIndexBuffer = Buffer::createDeviceLocal(m_ClusterData.legacyIndices.data(), legacyBytes,
+					vk::BufferUsageFlagBits::eIndexBuffer | vk::BufferUsageFlagBits::eStorageBuffer,
+					m_DeviceContext.get(), m_TransientPool);
+			}
+
+			std::vector<GpuMeshClusterInfo> meshClusterInfo(meshCount);
+			for (uint32_t m = 0; m < meshCount; ++m) {
+				const Mesh& mesh = m_Meshes[m];
+				uint32_t firstCluster = mesh.firstCluster;
+				uint32_t clusterCount = mesh.clusterCount;
+				// 预 pass 目前固定画 LOD0:从 LOD 表取该级的簇区间(多 LOD 时
+				// mesh.clusterCount 是全部级总数,不能直接拿来发 mesh 组)。
+				if (mesh.lodCount > 0 && mesh.firstLod < m_ClusterData.lods.size()) {
+					const LodInfo& lod0 = m_ClusterData.lods[mesh.firstLod];
+					firstCluster = lod0.firstCluster;
+					clusterCount = lod0.clusterCount;
+				}
+				meshClusterInfo[m] = GpuMeshClusterInfo{
+					.firstCluster = firstCluster,
+					.clusterCount = clusterCount,
+					.firstLod = mesh.firstLod,
+					.lodCount = mesh.lodCount };
+			}
+			const vk::DeviceSize meshClusterBytes =
+				static_cast<vk::DeviceSize>(meshClusterInfo.size()) * sizeof(GpuMeshClusterInfo);
+			m_MeshClusterInfoBuffer = Buffer::createDeviceLocal(meshClusterInfo.data(), meshClusterBytes,
+				vk::BufferUsageFlagBits::eStorageBuffer,
+				m_DeviceContext.get(), m_TransientPool);
+
+			// set 5 描述符集:全局一份,cluster 静态缓冲只读。
+			m_ClusterSet = m_DescriptorAllocator.allocateSet(k_ClusterSet);
+			m_DescriptorAllocator.writeStorageBuffer(m_ClusterSet, k_ClusterCullBinding,
+				vk::DescriptorBufferInfo{ .buffer = *m_ClusterCullBuffer.getHandle(), .offset = 0, .range = cullBytes });
+			m_DescriptorAllocator.writeStorageBuffer(m_ClusterSet, k_ClusterDrawBinding,
+				vk::DescriptorBufferInfo{ .buffer = *m_ClusterDrawBuffer.getHandle(), .offset = 0, .range = drawBytes });
+			m_DescriptorAllocator.writeStorageBuffer(m_ClusterSet, k_LodInfoBinding,
+				vk::DescriptorBufferInfo{ .buffer = *m_LodInfoBuffer.getHandle(), .offset = 0, .range = lodBytes });
+			m_DescriptorAllocator.writeStorageBuffer(m_ClusterSet, k_ClusterVertexBinding,
+				vk::DescriptorBufferInfo{ .buffer = *m_ClusterVertexBuffer.getHandle(), .offset = 0, .range = clusterVbBytes });
+			m_DescriptorAllocator.writeStorageBuffer(m_ClusterSet, k_ClusterIndexBinding,
+				vk::DescriptorBufferInfo{ .buffer = *m_ClusterIndexBuffer.getHandle(), .offset = 0, .range = clusterIbBytes });
+			m_DescriptorAllocator.writeStorageBuffer(m_ClusterSet, k_MeshClusterInfoBinding,
+				vk::DescriptorBufferInfo{ .buffer = *m_MeshClusterInfoBuffer.getHandle(), .offset = 0, .range = meshClusterBytes });
+
+			// LOD 误差余量:局部空间最大误差 × 实例最大缩放(保守),给上一帧 HZB 平移路径用。
+			float maxLocalError = 0.0f;
+			for (const LodInfo& lod : m_ClusterData.lods)
+				maxLocalError = std::max(maxLocalError, lod.geometricError);
+			float maxScale = 1.0f;
+			for (const Instance& instance : items) {
+				const glm::mat4& t = instance.transform;
+				const float scale = std::max({
+					glm::length(glm::vec3(t[0])), glm::length(glm::vec3(t[1])), glm::length(glm::vec3(t[2])) });
+				maxScale = std::max(maxScale, scale);
+			}
+			m_MaxLodError = maxLocalError * maxScale;
+
+			FS_CORE_INFO("cluster 静态数据已上传: {} 簇 / {} LOD, clusterVB {} 顶点, clusterIB {} 索引(u16), legacyIB {} 索引; "
+				"clusterCull {}B, clusterDraw {}B, lodInfo {}B",
+				m_ClusterData.clustersCull.size(), m_ClusterData.lods.size(),
+				m_ClusterData.vertices.size(), m_ClusterData.indices.size(),
+				m_ClusterData.legacyIndices.size(), cullBytes, drawBytes, lodBytes);
+		}
+		else {
+			FS_CORE_WARN("cluster 静态数据为空(没有任何 mesh 产生簇)");
+		}
+
+		// 每帧槽一份 per-instance LOD 状态(双缓冲,初始 LOD0):prepass 读旧值+滞回写新值,
+		// main task 读同一槽的新值,保证预 pass/主 pass 选级一致。
+		m_LodStateStride = static_cast<uint32_t>(AlignStorageRegion(
+			static_cast<vk::DeviceSize>(items.size()) * sizeof(uint32_t)));
+		std::vector<uint8_t> lodStateInit(static_cast<size_t>(m_LodStateStride) * k_MaxFramesInFlight, 0);
+		m_LodStateBuffer = Buffer::createDeviceLocal(lodStateInit.data(), lodStateInit.size(),
+			vk::BufferUsageFlagBits::eStorageBuffer, m_DeviceContext.get(), m_TransientPool);
+
+		// set 6:阴影 mesh pass 辅助描述符(lodState 每槽 + 静态 slotMesh)。
+		for (uint32_t slot = 0; slot < k_MaxFramesInFlight; ++slot) {
+			m_AuxSets[slot] = m_DescriptorAllocator.allocateSet(k_AuxSet);
+			m_DescriptorAllocator.writeStorageBuffer(m_AuxSets[slot], k_AuxLodStateBinding,
+				vk::DescriptorBufferInfo{ .buffer = *m_LodStateBuffer.getHandle(),
+					.offset = static_cast<vk::DeviceSize>(slot) * m_LodStateStride,
+					.range = static_cast<vk::DeviceSize>(items.size()) * sizeof(uint32_t) });
+			m_DescriptorAllocator.writeStorageBuffer(m_AuxSets[slot], k_AuxSlotMeshBinding,
+				vk::DescriptorBufferInfo{ .buffer = *m_SlotMeshBuffer.getHandle(), .offset = 0,
+					.range = slotMeshBytes });
+		}
 
 		// ---- 每帧槽资源 + set 3 ----
 		const vk::DeviceSize meshCountsBytes = static_cast<vk::DeviceSize>(meshCount) * sizeof(uint32_t);
@@ -1332,13 +1456,15 @@ namespace Fish {
 		uint32_t mismatches = 0;
 		for (uint32_t m = 0; m < meshCount; ++m) {
 			visible += meshCounts[m];
-			commandInstances += commands[m].instanceCount;
-			if (commands[m].instanceCount != meshCounts[m]) {
-				if (mismatches < 8) {
-					FS_CORE_ERROR("cull async readback mismatch mesh {}: meshCounts={} commands.instanceCount={}",
-						m, meshCounts[m], commands[m].instanceCount);
+			if (!hzbOnThisFrame) {
+				commandInstances += commands[m].instanceCount;
+				if (commands[m].instanceCount != meshCounts[m]) {
+					if (mismatches < 8) {
+						FS_CORE_ERROR("cull async readback mismatch mesh {}: meshCounts={} commands.instanceCount={}",
+							m, meshCounts[m], commands[m].instanceCount);
+					}
+					++mismatches;
 				}
-				++mismatches;
 			}
 		}
 		if (mismatches > 0) {
@@ -1461,10 +1587,12 @@ namespace Fish {
 				return out;
 			}();
 
-		// HZB ON 时:回读整条 HZB 链,先核对各级 max 归约内部一致,再用它做 CPU 参考遮挡测试。
+		// HZB ON 时:回读整条 HZB 链,先核对各级 max/min 归约内部一致,再用它做 CPU 参考遮挡测试。
 		std::vector<float> hzbData;
+		std::vector<float> hzbMinData;
 		std::vector<size_t> hzbOffsets;
 		uint32_t hzbBuildMismatches = 0;
+		uint32_t hzbMinBuildMismatches = 0;
 		if (hzbOnFrame) {
 			const uint32_t mipCount = m_HzbMipCount;
 			size_t totalFloats = 0;
@@ -1477,20 +1605,28 @@ namespace Fish {
 			Buffer staging(hzbBytes, vk::BufferUsageFlagBits::eTransferDst,
 				vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
 				m_DeviceContext.get());
+			Buffer minStaging(hzbBytes, vk::BufferUsageFlagBits::eTransferDst,
+				vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+				m_DeviceContext.get());
 			vk::raii::CommandBuffer cmd = beginSingleTimeCommands(m_DeviceContext.get(), m_TransientPool);
-			vk::ImageMemoryBarrier toSrc{};
-			toSrc.oldLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
-			toSrc.newLayout = vk::ImageLayout::eTransferSrcOptimal;
-			toSrc.srcQueueFamilyIndex = vk::QueueFamilyIgnored;
-			toSrc.dstQueueFamilyIndex = vk::QueueFamilyIgnored;
-			toSrc.image = *m_HzbImage.getHandle();
-			toSrc.subresourceRange = { .aspectMask = vk::ImageAspectFlagBits::eColor,
-				.baseMipLevel = 0, .levelCount = VK_REMAINING_MIP_LEVELS,
-				.baseArrayLayer = 0, .layerCount = 1 };
-			toSrc.srcAccessMask = vk::AccessFlagBits::eShaderRead;
-			toSrc.dstAccessMask = vk::AccessFlagBits::eTransferRead;
+			const auto toSrcBarrier = [&](vk::Image image) {
+				vk::ImageMemoryBarrier b{};
+				b.oldLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
+				b.newLayout = vk::ImageLayout::eTransferSrcOptimal;
+				b.srcQueueFamilyIndex = vk::QueueFamilyIgnored;
+				b.dstQueueFamilyIndex = vk::QueueFamilyIgnored;
+				b.image = image;
+				b.subresourceRange = { .aspectMask = vk::ImageAspectFlagBits::eColor,
+					.baseMipLevel = 0, .levelCount = VK_REMAINING_MIP_LEVELS,
+					.baseArrayLayer = 0, .layerCount = 1 };
+				b.srcAccessMask = vk::AccessFlagBits::eShaderRead;
+				b.dstAccessMask = vk::AccessFlagBits::eTransferRead;
+				return b;
+			};
 			cmd.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eTransfer,
-				{}, {}, nullptr, toSrc);
+				{}, {}, nullptr, toSrcBarrier(*m_HzbImage.getHandle()));
+			cmd.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eTransfer,
+				{}, {}, nullptr, toSrcBarrier(*m_HzbMinImage.getHandle()));
 			for (uint32_t k = 0; k < mipCount; ++k) {
 				const uint32_t w = std::max(1u, m_HzbBaseW >> k);
 				const uint32_t h = std::max(1u, m_HzbBaseH >> k);
@@ -1502,41 +1638,71 @@ namespace Fish {
 					.imageOffset = { 0, 0, 0 }, .imageExtent = { w, h, 1 } };
 				cmd.copyImageToBuffer(*m_HzbImage.getHandle(),
 					vk::ImageLayout::eTransferSrcOptimal, *staging.getHandle(), region);
+				cmd.copyImageToBuffer(*m_HzbMinImage.getHandle(),
+					vk::ImageLayout::eTransferSrcOptimal, *minStaging.getHandle(), region);
 			}
-			vk::ImageMemoryBarrier toRead{};
-			toRead.oldLayout = vk::ImageLayout::eTransferSrcOptimal;
-			toRead.newLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
-			toRead.srcQueueFamilyIndex = vk::QueueFamilyIgnored;
-			toRead.dstQueueFamilyIndex = vk::QueueFamilyIgnored;
-			toRead.image = *m_HzbImage.getHandle();
-			toRead.subresourceRange = toSrc.subresourceRange;
-			toRead.srcAccessMask = vk::AccessFlagBits::eTransferRead;
-			toRead.dstAccessMask = vk::AccessFlagBits::eShaderRead;
+			const auto toReadBarrier = [&](vk::Image image) {
+				vk::ImageMemoryBarrier b{};
+				b.oldLayout = vk::ImageLayout::eTransferSrcOptimal;
+				b.newLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
+				b.srcQueueFamilyIndex = vk::QueueFamilyIgnored;
+				b.dstQueueFamilyIndex = vk::QueueFamilyIgnored;
+				b.image = image;
+				b.subresourceRange = { .aspectMask = vk::ImageAspectFlagBits::eColor,
+					.baseMipLevel = 0, .levelCount = VK_REMAINING_MIP_LEVELS,
+					.baseArrayLayer = 0, .layerCount = 1 };
+				b.srcAccessMask = vk::AccessFlagBits::eTransferRead;
+				b.dstAccessMask = vk::AccessFlagBits::eShaderRead;
+				return b;
+			};
 			cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eComputeShader,
-				{}, {}, nullptr, toRead);
+				{}, {}, nullptr, toReadBarrier(*m_HzbImage.getHandle()));
+			cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eComputeShader,
+				{}, {}, nullptr, toReadBarrier(*m_HzbMinImage.getHandle()));
 			endSingleTimeCommands(m_DeviceContext.get(), cmd);
 
 			hzbData.resize(totalFloats);
 			memcpy(hzbData.data(), staging.map(0, hzbBytes), static_cast<size_t>(hzbBytes));
 			staging.unmap();
+			hzbMinData.resize(totalFloats);
+			memcpy(hzbMinData.data(), minStaging.map(0, hzbBytes), static_cast<size_t>(hzbBytes));
+			minStaging.unmap();
 
-			// 内部一致:每级纹素 == 上一级 2x2 子纹素的 max。
+			// 内部一致:每级纹素 == 上一级 2x2 子纹素的 max / min(只统计存在的子纹素)。
 			for (uint32_t k = 1; k < mipCount; ++k) {
 				const uint32_t w = std::max(1u, m_HzbBaseW >> k);
 				const uint32_t h = std::max(1u, m_HzbBaseH >> k);
 				const float* dst = hzbData.data() + hzbOffsets[k];
 				const float* src = hzbData.data() + hzbOffsets[k - 1];
-				const uint32_t sw = w * 2;
+				const float* minDst = hzbMinData.data() + hzbOffsets[k];
+				const float* minSrc = hzbMinData.data() + hzbOffsets[k - 1];
+				const uint32_t sw = std::max(1u, m_HzbBaseW >> (k - 1));
+				const uint32_t sh = std::max(1u, m_HzbBaseH >> (k - 1));
 				for (uint32_t y = 0; y < h; ++y) {
 					for (uint32_t x = 0; x < w; ++x) {
-						const float expected = std::max(
-							std::max(src[(y * 2) * sw + x * 2], src[(y * 2) * sw + x * 2 + 1]),
-							std::max(src[(y * 2 + 1) * sw + x * 2], src[(y * 2 + 1) * sw + x * 2 + 1]));
+						float expected = 0.0f;
+						float expectedMin = 1.0f;
+						for (uint32_t dy = 0; dy < 2; ++dy) {
+							for (uint32_t dx = 0; dx < 2; ++dx) {
+								const uint32_t sx = x * 2 + dx;
+								const uint32_t sy = y * 2 + dy;
+								if (sx >= sw || sy >= sh)
+									continue;
+								expected = std::max(expected, src[sy * sw + sx]);
+								expectedMin = std::min(expectedMin, minSrc[sy * sw + sx]);
+							}
+						}
 						if (std::fabs(dst[y * w + x] - expected) > 1e-6f) {
 							if (hzbBuildMismatches < 8)
 								FS_CORE_ERROR("HZB build mismatch mip {} ({},{}): gpu={} cpu={}",
 									k, x, y, dst[y * w + x], expected);
 							++hzbBuildMismatches;
+						}
+						if (std::fabs(minDst[y * w + x] - expectedMin) > 1e-6f) {
+							if (hzbMinBuildMismatches < 8)
+								FS_CORE_ERROR("HZB min build mismatch mip {} ({},{}): gpu={} cpu={}",
+									k, x, y, minDst[y * w + x], expectedMin);
+							++hzbMinBuildMismatches;
 						}
 					}
 				}
@@ -1629,23 +1795,38 @@ namespace Fish {
 		for (uint32_t m = 0; m < meshCount; ++m) {
 			const Mesh& mesh = m_Meshes[m];
 			const vk::DrawIndexedIndirectCommand& cmd = gpuCommands[m];
-			if (cmd.instanceCount != gpuMeshCounts[m] || cmd.instanceCount != cpuCounts[m]) {
-				if (mismatches < 8) {
-					FS_CORE_ERROR("cull readback mismatch mesh {}: command={} count={} cpu={}",
-						m, cmd.instanceCount, gpuMeshCounts[m], cpuCounts[m]);
+			uint32_t count = 0;
+			if (hzbOnFrame) {
+				// mesh 主 pass 路径:名单 B 由主 pass task 写,没有间接命令数组可核。
+				count = gpuMeshCounts[m];
+				if (count != cpuCounts[m]) {
+					if (mismatches < 8) {
+						FS_CORE_ERROR("cull readback mismatch mesh {}: count={} cpu={}",
+							m, count, cpuCounts[m]);
+					}
+					++mismatches;
 				}
-				++mismatches;
 			}
-			if (cmd.indexCount != mesh.indexCount || cmd.firstIndex != mesh.firstIndex ||
-				cmd.vertexOffset != static_cast<int32_t>(mesh.firstVertex) ||
-				cmd.firstInstance != meshBase[m]) {
-				if (mismatches < 8)
-					FS_CORE_ERROR("cull readback command field mismatch mesh {}", m);
-				++mismatches;
+			else {
+				if (cmd.instanceCount != gpuMeshCounts[m] || cmd.instanceCount != cpuCounts[m]) {
+					if (mismatches < 8) {
+						FS_CORE_ERROR("cull readback mismatch mesh {}: command={} count={} cpu={}",
+							m, cmd.instanceCount, gpuMeshCounts[m], cpuCounts[m]);
+					}
+					++mismatches;
+				}
+				if (cmd.indexCount != mesh.indexCount || cmd.firstIndex != mesh.firstIndex ||
+					cmd.vertexOffset != static_cast<int32_t>(mesh.firstVertex) ||
+					cmd.firstInstance != meshBase[m]) {
+					if (mismatches < 8)
+						FS_CORE_ERROR("cull readback command field mismatch mesh {}", m);
+					++mismatches;
+				}
+				count = cmd.instanceCount;
 			}
-			gpuTotal += cmd.instanceCount;
+			gpuTotal += count;
 
-			for (uint32_t slot = 0; slot < cmd.instanceCount && slot < instanceCount; ++slot) {
+			for (uint32_t slot = 0; slot < count && slot < instanceCount; ++slot) {
 				const uint32_t index = meshBase[m] + slot;
 				if (index >= instanceCount) { ++invalidIds; continue; }
 				const uint32_t id = gpuVisibleIds[index];
@@ -1670,9 +1851,9 @@ namespace Fish {
 
 		Diagnostics::Session::Get().Counters().mainInstances = gpuTotal;
 
-		FS_CORE_INFO("cull readback: gpu visible {}/{} (culled {}), meshes={}, mismatches={}, invalidIds={}, duplicates={}, hzb={}, hzbBuildMismatches={}",
+		FS_CORE_INFO("cull readback: gpu visible {}/{} (culled {}), meshes={}, mismatches={}, invalidIds={}, duplicates={}, hzb={}, hzbBuildMismatches={}, hzbMinBuildMismatches={}",
 			gpuTotal, instanceCount, instanceCount - gpuTotal, meshCount, mismatches, invalidIds, duplicates,
-			hzbOnFrame ? 1 : 0, hzbBuildMismatches);
+			hzbOnFrame ? 1 : 0, hzbBuildMismatches, hzbMinBuildMismatches);
 	}
 
 	// 阴影异步回读:读回每个 view 的 meshCounts 和 commands(滞后 k_MaxFramesInFlight 帧),
@@ -1942,25 +2123,20 @@ namespace Fish {
 	}
 
 	MeshId VulkanRendererAPI::CreateMesh(const MeshVertex* vertices, uint32_t vertexCount,
-		const uint32_t* indices, uint32_t indexCount)
+		const uint32_t* indices, uint32_t indexCount,
+		const ClusterizedMeshData* clusters)
 	{
 		if (vertices == nullptr || vertexCount == 0)
 			return k_InvalidMeshId;
 		if (indexCount > 0 && indices == nullptr)
 			return k_InvalidMeshId;
 
-		EnsureVertexCapacity(m_VertexCount + vertexCount);
-		EnsureIndexCapacity(m_IndexCount + indexCount);
-
-		UploadVertices(vertices, vertexCount, m_VertexCount);
-		if (indexCount > 0)
-			UploadIndices(indices, indexCount, m_IndexCount);
-
+		// 几何不再写旧的整 mesh 大 VB/IB:集群 VB + legacy 索引(指向集群 VB)就是唯一一份。
 		Mesh mesh{};
-		mesh.firstVertex = m_VertexCount;
+		mesh.firstVertex = 0;
 		mesh.vertexCount = vertexCount;
-		mesh.firstIndex  = m_IndexCount;
-		mesh.indexCount  = indexCount;
+		mesh.firstIndex  = 0;
+		mesh.indexCount  = 0;
 		mesh.aabbMin = vertices[0].position;
 		mesh.aabbMax = vertices[0].position;
 		for (uint32_t i = 1; i < vertexCount; ++i) {
@@ -1968,8 +2144,49 @@ namespace Fish {
 			mesh.aabbMax = glm::max(mesh.aabbMax, vertices[i].position);
 		}
 
-		m_VertexCount += vertexCount;
-		m_IndexCount  += indexCount;
+		// cluster 化数据:有烘焙数据用烘焙数据,否则现场按 LOD0 切簇。
+		ClusterizedMeshData fallback;
+		const ClusterizedMeshData* source = clusters;
+		if (source == nullptr || source->Empty()) {
+			BuildSingleLodClusterized(vertices, vertexCount, indices, indexCount, fallback);
+			source = &fallback;
+		}
+		if (!source->Empty()) {
+			const uint32_t clusterBase = static_cast<uint32_t>(m_ClusterData.clustersCull.size());
+			const uint32_t vertexBase = static_cast<uint32_t>(m_ClusterData.vertices.size());
+			const uint32_t indexBase = static_cast<uint32_t>(m_ClusterData.indices.size());
+			const uint32_t lodBase = static_cast<uint32_t>(m_ClusterData.lods.size());
+			const uint32_t legacyBase = static_cast<uint32_t>(m_ClusterData.legacyIndices.size());
+
+			for (LodInfo lod : source->lods) {
+				lod.firstCluster += clusterBase;
+				m_ClusterData.lods.push_back(lod);
+			}
+			for (const ClusterCull& cull : source->clustersCull)
+				m_ClusterData.clustersCull.push_back(cull);
+			for (ClusterDraw draw : source->clustersDraw) {
+				draw.vertexOffset += vertexBase;
+				draw.indexOffset += indexBase;
+				m_ClusterData.clustersDraw.push_back(draw);
+			}
+			m_ClusterData.vertices.insert(m_ClusterData.vertices.end(),
+				source->vertices.begin(), source->vertices.end());
+			m_ClusterData.indices.insert(m_ClusterData.indices.end(),
+				source->indices.begin(), source->indices.end());
+			for (const uint32_t idx : source->legacyIndices)
+				m_ClusterData.legacyIndices.push_back(idx + vertexBase);
+
+			mesh.firstCluster = clusterBase;
+			mesh.clusterCount = static_cast<uint32_t>(source->clustersCull.size());
+			mesh.firstLod = lodBase;
+			mesh.lodCount = static_cast<uint32_t>(source->lods.size());
+			mesh.legacyFirstIndex = legacyBase;
+			mesh.legacyIndexCount = static_cast<uint32_t>(source->legacyIndices.size());
+			// 旧 VS 管线(阴影/OFF 对照)也改画集群 VB + legacy 索引:vertexOffset 恒 0。
+			mesh.firstVertex = 0;
+			mesh.firstIndex = legacyBase;
+			mesh.indexCount = static_cast<uint32_t>(source->legacyIndices.size());
+		}
 
 		EnsureMeshCapacity();
 		m_Meshes.push_back(mesh);
@@ -2054,7 +2271,8 @@ namespace Fish {
 			m_DescriptorAllocator.layoutHandles(),
 			std::vector<vk::PushConstantRange>{ vk::PushConstantRange{
 				.stageFlags = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment |
-					vk::ShaderStageFlagBits::eCompute,
+					vk::ShaderStageFlagBits::eCompute |
+					vk::ShaderStageFlagBits::eTaskEXT | vk::ShaderStageFlagBits::eMeshEXT,
 				.offset = 0,
 				.size = 32 } });
 
@@ -2256,7 +2474,7 @@ namespace Fish {
 
 			// 同上:只推 viewProj,不碰光源那一段。
 			commandBuffer.pushConstants<glm::mat4>(m_PipelineCache->layout(),
-				vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eCompute, 0,
+				vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eCompute | vk::ShaderStageFlagBits::eTaskEXT | vk::ShaderStageFlagBits::eMeshEXT, 0,
 				viewProjection);
 
 			commandBuffer.bindVertexBuffers(0, *target.buffer.getHandle(), { 0 });
@@ -2383,8 +2601,17 @@ namespace Fish {
 			if (m_HzbEnabled && m_HzbDescriptorsCreated) {
 				const glm::vec3 mainEye = ResolvePassCameraPosition(cameraPositions, passCameras, RenderPass::Main);
 				const vk::Extent2D extent = m_SwapChain.extent();
-				const bool prevOk = !m_HzbDisablePrev && m_PrevHzbValid && m_PrevHzbExtent == extent &&
-					glm::length(m_PrevEye - mainEye) <= 1e-4f;
+				// 相机平移也启用上一帧 HZB:阶段 1 shader 用 min-HZB + |Δ| 做保守扩张。
+				// FS_HZB_PREV_MOVE=0 时退回旧的"平移只做视锥"行为,方便 A/B。
+				bool prevOk = !m_HzbDisablePrev && m_PrevHzbValid && m_PrevHzbExtent == extent;
+				if (prevOk && m_HzbDisablePrevMove && glm::length(m_PrevEye - mainEye) > 1e-4f)
+					prevOk = false;
+				// 上一帧投影的像素焦距(像素/单位正切):mainVP = FlipY·P·V,第 1 行 xyz 范数 = P11。
+				const glm::vec3 vpRow1(m_PrevMainVP[0][1], m_PrevMainVP[1][1], m_PrevMainVP[2][1]);
+				const float focalPx = 0.5f * static_cast<float>(m_PrevHzbExtent.height) * glm::length(vpRow1);
+				// 当前帧像素焦距(LOD 选级用;主相机与上一帧同分辨率同投影,单独再算一次)。
+				const glm::vec3 curVpRow1(mainVP[0][1], mainVP[1][1], mainVP[2][1]);
+				const float focalCurPx = 0.5f * static_cast<float>(extent.height) * glm::length(curVpRow1);
 				HzbParams hp{};
 				hp.prevViewProj = m_PrevMainVP;
 				hp.currentViewProj = mainVP;
@@ -2396,6 +2623,11 @@ namespace Fish {
 				hp.params2 = glm::vec4(static_cast<float>(instanceCount),
 					static_cast<float>(meshCount), static_cast<float>(extent.width),
 					static_cast<float>(extent.height));
+				// params3.y=当前焦距, z=LOD 阈值像素(<=0 强制 LOD0;<= -2 解码为强制级别), w=最大 LOD 误差余量
+				float lodParamZ = m_LodEnabled ? m_LodThresholdPx : -1.0f;
+				if (m_LodForceLevel >= 0)
+					lodParamZ = -2.0f - static_cast<float>(m_LodForceLevel);
+				hp.params3 = glm::vec4(focalPx, focalCurPx, lodParamZ, m_MaxLodError);
 				memcpy(m_HzbParamsMapped[frameSlot], &hp, sizeof(hp));
 			}
 
@@ -2446,17 +2678,14 @@ namespace Fish {
 		GpuStats gpu;
 		if (frame.HasStatistics() && frame.StatisticsPending()) {
 			if (diag.Active()) {
-				// 五个值按创建时 flag 的顺序排列。
-				uint64_t values[5] = { 0, 0, 0, 0, 0 };
+				// 两个值按创建时 flag 的顺序排列(fragment, compute);mesh 路径不统计输入装配/VS。
+				uint64_t values[2] = { 0, 0 };
 				const vk::Result queryResult = frame.statisticsQueryPool().getResults(
 					0, 1, sizeof(values), values, sizeof(uint64_t), vk::QueryResultFlagBits::e64);
 				if (queryResult == vk::Result::eSuccess) {
 					gpu.valid = true;
-					gpu.inputAssemblyVertices      = values[0];
-					gpu.inputAssemblyPrimitives    = values[1];
-					gpu.vertexShaderInvocations    = values[2];
-					gpu.fragmentShaderInvocations  = values[3];
-					gpu.computeShaderInvocations   = values[4];
+					gpu.fragmentShaderInvocations  = values[0];
+					gpu.computeShaderInvocations   = values[1];
 				}
 			}
 			frame.SetStatisticsPending(false);
@@ -2697,24 +2926,25 @@ namespace Fish {
 			}
 		}
 
-		// ---- 阴影 pass:3 个级联 + 每盏点光 6 个面,全部走间接绘制 ----
+		// ---- 阴影 pass:3 个级联 + 每盏点光 6 个面,task+mesh 走 cluster(与主 pass 同 LOD) ----
 		{
-			auto shadowShader = std::dynamic_pointer_cast<VulkanShader>(m_ShadowShader);
-			FS_CORE_ASSERT(shadowShader, "阴影 shader 不是 Vulkan 的");
+			auto shadowTask = std::dynamic_pointer_cast<VulkanShader>(m_ShadowTaskShader);
+			auto shadowMesh = std::dynamic_pointer_cast<VulkanShader>(m_ShadowMeshShader);
+			FS_CORE_ASSERT(shadowTask && shadowTask->hasTask(), "ShadowTask shader 不是 task 模块");
+			FS_CORE_ASSERT(shadowMesh && shadowMesh->isMesh(), "ShadowMesh shader 不是 mesh 模块");
 
 			constexpr const char* kShadowPassNames[3] = { "ShadowPass0", "ShadowPass1", "ShadowPass2" };
 
 			const PipelineDesc shadowDesc{
-				.vertexModule   = shadowShader->module(),
-				.fragmentModule = shadowShader->module(),
-				.vertexEntry    = shadowShader->vertexEntry(),
-				.fragmentEntry  = shadowShader->fragmentEntry(),
-				.vertexStride   = k_MeshVertexStride,
+				.fragmentModule = nullptr,
+				.taskModule     = shadowTask->module(),
+				.meshModule     = shadowMesh->module(),
+				.taskEntry      = shadowTask->taskEntry(),
+				.meshEntry      = shadowMesh->meshEntry(),
 				.colorFormat    = vk::Format::eUndefined,
 				.depthFormat    = m_ShadowImages[0].getFormat()
 			};
-			vk::raii::Pipeline& shadowPipeline =
-				m_PipelineCache->GetOrCreate(shadowDesc, shadowShader->vertexInput());
+			vk::raii::Pipeline& shadowPipeline = m_PipelineCache->GetOrCreateMesh(shadowDesc);
 			commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *shadowPipeline);
 			counters.pipelineBinds++;
 
@@ -2734,15 +2964,16 @@ namespace Fish {
 				const vk::DeviceSize viewStride =
 					static_cast<vk::DeviceSize>(meshCount) * sizeof(vk::DrawIndexedIndirectCommand);
 
-				// set 3 阴影描述符集、顶点/索引缓冲只绑一次;图形 bind point 的绑定
-				// 跨 begin/endRendering 保持。
+				// set 3 阴影描述符集、set 5 cluster、set 6 LOD 状态只在循环前绑一次。
 				const uint32_t offsets[1] = { 0 };
 				commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
 					m_PipelineCache->layout(), k_GpuDrivenSet, *shadowFrame.descriptorSet, offsets);
-				counters.descriptorSetBinds++;
-				commandBuffer.bindVertexBuffers(0, *m_MeshVertexBuffer.getHandle(), { 0 });
-				commandBuffer.bindIndexBuffer(*m_MeshIndexBuffer.getHandle(), 0,
-					vk::IndexType::eUint32);
+				commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
+					m_PipelineCache->layout(), k_ClusterSet, *m_ClusterSet, nullptr);
+				commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
+					m_PipelineCache->layout(), k_AuxSet, *m_AuxSets[frameSlot], nullptr);
+				counters.descriptorSetBinds += 3;
+				const uint32_t instanceCount = static_cast<uint32_t>(items.size());
 
 				for (uint32_t cascade = 0; cascade < k_ShadowCascadeCount; ++cascade) {
 					Image& shadowImage = m_ShadowImages[cascade];
@@ -2781,17 +3012,15 @@ namespace Fish {
 						vk::Extent2D{ size, size } });
 
 					commandBuffer.pushConstants<uint32_t>(m_PipelineCache->layout(),
-						vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eCompute,
+						vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment |
+							vk::ShaderStageFlagBits::eCompute |
+							vk::ShaderStageFlagBits::eTaskEXT | vk::ShaderStageFlagBits::eMeshEXT,
 						0, cascade);
 					counters.pushConstantCalls++;
 
-					commandBuffer.drawIndexedIndirect(*shadowFrame.commands.getHandle(),
-						static_cast<vk::DeviceSize>(cascade) * viewStride, meshCount,
-						static_cast<uint32_t>(sizeof(vk::DrawIndexedIndirectCommand)));
+					commandBuffer.drawMeshTasksEXT(instanceCount, 1, 1);
 					counters.drawnShadow += meshCount;
-					counters.indexedDraws += meshCount;
 					CoveragePoints::RenderMeshPath.Hit();
-					CoveragePoints::RenderIndexed.Hit();
 
 					EndDebugLabel(commandBuffer);
 					commandBuffer.endRendering();
@@ -2854,17 +3083,15 @@ namespace Fish {
 						commandBuffer.setDepthWriteEnable(vk::True);
 
 						commandBuffer.pushConstants<uint32_t>(m_PipelineCache->layout(),
-							vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eCompute,
+							vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment |
+								vk::ShaderStageFlagBits::eCompute |
+								vk::ShaderStageFlagBits::eTaskEXT | vk::ShaderStageFlagBits::eMeshEXT,
 							0, view);
 						counters.pushConstantCalls++;
 
-						commandBuffer.drawIndexedIndirect(*shadowFrame.commands.getHandle(),
-							static_cast<vk::DeviceSize>(view) * viewStride, meshCount,
-							static_cast<uint32_t>(sizeof(vk::DrawIndexedIndirectCommand)));
+						commandBuffer.drawMeshTasksEXT(instanceCount, 1, 1);
 						counters.drawnShadow += meshCount;
-						counters.indexedDraws += meshCount;
 						CoveragePoints::RenderMeshPath.Hit();
-						CoveragePoints::RenderIndexed.Hit();
 
 						EndDebugLabel(commandBuffer);
 						commandBuffer.endRendering();
@@ -2921,17 +3148,9 @@ namespace Fish {
 			const uint32_t dynamicOffsets[1] = { 0 };
 
 			if (hzbOn) {
-				auto phase1Shader = std::dynamic_pointer_cast<VulkanShader>(m_HzbPhase1Shader);
-				auto phase2Shader = std::dynamic_pointer_cast<VulkanShader>(m_HzbPhase2Shader);
 				auto buildShader = std::dynamic_pointer_cast<VulkanShader>(m_HzbBuildShader);
-				FS_CORE_ASSERT(phase1Shader && phase1Shader->isCompute(), "HZB phase1 shader 不是 compute 模块");
-				FS_CORE_ASSERT(phase2Shader && phase2Shader->isCompute(), "HZB phase2 shader 不是 compute 模块");
 				FS_CORE_ASSERT(buildShader && buildShader->isCompute(), "HZB build shader 不是 compute 模块");
 
-				vk::raii::Pipeline& phase1Pipeline = m_PipelineCache->GetOrCreateCompute(
-					phase1Shader->module(), phase1Shader->computeEntry());
-				vk::raii::Pipeline& phase2Pipeline = m_PipelineCache->GetOrCreateCompute(
-					phase2Shader->module(), phase2Shader->computeEntry());
 				vk::raii::Pipeline& buildPipeline = m_PipelineCache->GetOrCreateCompute(
 					buildShader->module(), buildShader->computeEntry());
 
@@ -2942,52 +3161,26 @@ namespace Fish {
 						vk::ImageLayout::eUndefined, vk::ImageLayout::eShaderReadOnlyOptimal,
 						vk::PipelineStageFlagBits::eTopOfPipe,
 						vk::AccessFlags(vk::AccessFlagBits::eNone),
-						vk::PipelineStageFlagBits::eComputeShader,
+						vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTaskShaderEXT | vk::PipelineStageFlagBits::eMeshShaderEXT,
+						vk::AccessFlags(vk::AccessFlagBits::eShaderRead),
+						vk::ImageAspectFlagBits::eColor, 0, VK_REMAINING_MIP_LEVELS);
+					imageBarrier(commandBuffer, *m_HzbMinImage.getHandle(),
+						vk::ImageLayout::eUndefined, vk::ImageLayout::eShaderReadOnlyOptimal,
+						vk::PipelineStageFlagBits::eTopOfPipe,
+						vk::AccessFlags(vk::AccessFlagBits::eNone),
+						vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTaskShaderEXT | vk::PipelineStageFlagBits::eMeshShaderEXT,
 						vk::AccessFlags(vk::AccessFlagBits::eShaderRead),
 						vk::ImageAspectFlagBits::eColor, 0, VK_REMAINING_MIP_LEVELS);
 				}
 
-				// ---- 阶段 1:视锥 + 上一帧 HZB 宽剔除,写名单 A ----
+				// ---- 阶段 1(并入深度预 pass 的 task shader):清零名单 A 计数 ----
 				commandBuffer.fillBuffer(*gpuFrame.meshCounts.getHandle(), 0, meshCountsBytes, 0);
 				bufferBarrier(commandBuffer, *gpuFrame.meshCounts.getHandle(),
 					vk::PipelineStageFlagBits::eTransfer,
 					vk::AccessFlags(vk::AccessFlagBits::eTransferWrite),
-					vk::PipelineStageFlagBits::eComputeShader,
+					vk::PipelineStageFlagBits::eTaskShaderEXT | vk::PipelineStageFlagBits::eMeshShaderEXT,
 					vk::AccessFlags(vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite),
 					0, meshCountsBytes);
-
-				commandBuffer.bindPipeline(vk::PipelineBindPoint::eCompute, *phase1Pipeline);
-				counters.pipelineBinds++;
-				commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eCompute,
-					m_PipelineCache->layout(), k_GpuDrivenSet, *gpuFrame.descriptorSet, dynamicOffsets);
-				commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eCompute,
-					m_PipelineCache->layout(), k_HZBSet, *m_HzbCullSets[frameSlot], dynamicOffsets);
-				counters.descriptorSetBinds += 2;
-				commandBuffer.dispatch(cullGroups, 1, 1);
-
-				bufferBarrier(commandBuffer, *gpuFrame.meshCounts.getHandle(),
-					vk::PipelineStageFlagBits::eComputeShader,
-					vk::AccessFlags(vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite),
-					vk::PipelineStageFlagBits::eComputeShader,
-					vk::AccessFlags(vk::AccessFlagBits::eShaderRead),
-					0, meshCountsBytes);
-
-				commandBuffer.bindPipeline(vk::PipelineBindPoint::eCompute, *finalizePipeline);
-				counters.pipelineBinds++;
-				commandBuffer.dispatch(finalizeGroups, 1, 1);
-
-				bufferBarrier(commandBuffer, *gpuFrame.commands.getHandle(),
-					vk::PipelineStageFlagBits::eComputeShader,
-					vk::AccessFlags(vk::AccessFlagBits::eShaderWrite),
-					vk::PipelineStageFlagBits::eDrawIndirect,
-					vk::AccessFlags(vk::AccessFlagBits::eIndirectCommandRead),
-					0, commandBytes);
-				bufferBarrier(commandBuffer, *gpuFrame.visibleIds.getHandle(),
-					vk::PipelineStageFlagBits::eComputeShader,
-					vk::AccessFlags(vk::AccessFlagBits::eShaderWrite),
-					vk::PipelineStageFlagBits::eVertexShader,
-					vk::AccessFlags(vk::AccessFlagBits::eShaderRead),
-					0, visibleIdsBytes);
 
 				if (frame.HasTimestamps()) {
 					commandBuffer.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe,
@@ -3035,34 +3228,61 @@ namespace Fish {
 				commandBuffer.setDepthTestEnable(vk::True);
 				commandBuffer.setDepthWriteEnable(vk::True);
 
-				auto litShader = std::dynamic_pointer_cast<VulkanShader>(items.front().shader);
-				FS_CORE_ASSERT(litShader, "Instance.shader 不是 Vulkan 的");
-				if (litShader) {
+				auto prepassTask = std::dynamic_pointer_cast<VulkanShader>(m_PrepassTaskShader);
+				auto prepassMesh = std::dynamic_pointer_cast<VulkanShader>(m_PrepassMeshShader);
+				FS_CORE_ASSERT(prepassTask && prepassTask->hasTask(), "Prepass task shader 不是 task 模块");
+				FS_CORE_ASSERT(prepassMesh && prepassMesh->isMesh(), "Prepass mesh shader 不是 mesh 模块");
+				FS_CORE_ASSERT(*m_ClusterSet != nullptr, "cluster 描述符集尚未创建");
+				if (prepassTask && prepassTask->hasTask() && prepassMesh && prepassMesh->isMesh() &&
+					*m_ClusterSet != nullptr) {
 					const PipelineDesc prepassDesc{
-						.vertexModule   = litShader->module(),
 						.fragmentModule = nullptr,
-						.vertexEntry    = litShader->vertexEntry(),
-						.vertexStride   = k_MeshVertexStride,
+						.taskModule     = prepassTask->module(),
+						.meshModule     = prepassMesh->module(),
+						.taskEntry      = prepassTask->taskEntry(),
+						.meshEntry      = prepassMesh->meshEntry(),
 						.colorFormat    = vk::Format::eUndefined,
 						.depthFormat    = m_SwapChain.GetDepthFormat()
 					};
-					vk::raii::Pipeline& prepassPipeline =
-						m_PipelineCache->GetOrCreate(prepassDesc, litShader->vertexInput());
+					vk::raii::Pipeline& prepassPipeline = m_PipelineCache->GetOrCreateMesh(prepassDesc);
 					commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *prepassPipeline);
 					counters.pipelineBinds++;
 					if (counters.pipelineBinds > 1)
 						counters.pipelineSwitches++;
 					commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
 						m_PipelineCache->layout(), k_GpuDrivenSet, *gpuFrame.descriptorSet, dynamicOffsets);
-					counters.descriptorSetBinds++;
-					commandBuffer.bindVertexBuffers(0, *m_MeshVertexBuffer.getHandle(), { 0 });
-					commandBuffer.bindIndexBuffer(*m_MeshIndexBuffer.getHandle(), 0,
-						vk::IndexType::eUint32);
-					commandBuffer.drawIndexedIndirect(*gpuFrame.commands.getHandle(), 0,
-						meshCount, static_cast<uint32_t>(sizeof(vk::DrawIndexedIndirectCommand)));
+					commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
+						m_PipelineCache->layout(), k_HZBSet, *m_HzbCullSets[frameSlot], dynamicOffsets);
+					commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
+						m_PipelineCache->layout(), k_ClusterSet, *m_ClusterSet, nullptr);
+					counters.descriptorSetBinds += 3;
+					commandBuffer.drawMeshTasksEXT(instanceCount, 1, 1);
 				}
 				EndDebugLabel(commandBuffer);
 				commandBuffer.endRendering();
+
+				// task shader 写了名单 A(counts/visibleIds):对主 pass task、诊断回读及后续阶段可见。
+				bufferBarrier(commandBuffer, *gpuFrame.meshCounts.getHandle(),
+					vk::PipelineStageFlagBits::eTaskShaderEXT | vk::PipelineStageFlagBits::eMeshShaderEXT,
+					vk::AccessFlags(vk::AccessFlagBits::eShaderWrite),
+					vk::PipelineStageFlagBits::eTaskShaderEXT | vk::PipelineStageFlagBits::eMeshShaderEXT |
+						vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer,
+					vk::AccessFlags(vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eTransferRead),
+					0, meshCountsBytes);
+				bufferBarrier(commandBuffer, *gpuFrame.visibleIds.getHandle(),
+					vk::PipelineStageFlagBits::eTaskShaderEXT | vk::PipelineStageFlagBits::eMeshShaderEXT,
+					vk::AccessFlags(vk::AccessFlagBits::eShaderWrite),
+					vk::PipelineStageFlagBits::eTaskShaderEXT | vk::PipelineStageFlagBits::eComputeShader,
+					vk::AccessFlags(vk::AccessFlagBits::eShaderRead),
+					0, visibleIdsBytes);
+				// 预 pass task 写本帧槽 LOD 状态,主 pass task 读同一槽(保证选级一致)。
+				bufferBarrier(commandBuffer, *m_LodStateBuffer.getHandle(),
+					vk::PipelineStageFlagBits::eTaskShaderEXT | vk::PipelineStageFlagBits::eMeshShaderEXT,
+					vk::AccessFlags(vk::AccessFlagBits::eShaderWrite),
+					vk::PipelineStageFlagBits::eTaskShaderEXT,
+					vk::AccessFlags(vk::AccessFlagBits::eShaderRead),
+					static_cast<vk::DeviceSize>(frameSlot) * m_LodStateStride,
+					static_cast<vk::DeviceSize>(instanceCount) * sizeof(uint32_t));
 
 				// 预 pass 深度写 -> HZB build 读(同时转 layout)
 				transitionSwapImage(commandBuffer, depthImage,
@@ -3081,17 +3301,32 @@ namespace Fish {
 
 				// ---- HZB build:逐 mip dispatch,整图 build 期间保持 GENERAL ----
 				const vk::Image hzbImage = *m_HzbImage.getHandle();
+				const vk::Image hzbMinImage = *m_HzbMinImage.getHandle();
 				const uint32_t mipCount = m_HzbMipCount;
 				if (m_HzbHasContent) {
 					imageBarrier(commandBuffer, hzbImage,
 						vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageLayout::eGeneral,
+						vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTaskShaderEXT | vk::PipelineStageFlagBits::eMeshShaderEXT,
+						vk::AccessFlags(vk::AccessFlagBits::eShaderRead),
 						vk::PipelineStageFlagBits::eComputeShader,
+						vk::AccessFlags(vk::AccessFlagBits::eShaderWrite),
+						vk::ImageAspectFlagBits::eColor, 0, VK_REMAINING_MIP_LEVELS);
+					imageBarrier(commandBuffer, hzbMinImage,
+						vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageLayout::eGeneral,
+						vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTaskShaderEXT | vk::PipelineStageFlagBits::eMeshShaderEXT,
 						vk::AccessFlags(vk::AccessFlagBits::eShaderRead),
 						vk::PipelineStageFlagBits::eComputeShader,
 						vk::AccessFlags(vk::AccessFlagBits::eShaderWrite),
 						vk::ImageAspectFlagBits::eColor, 0, VK_REMAINING_MIP_LEVELS);
 				} else {
 					imageBarrier(commandBuffer, hzbImage,
+						vk::ImageLayout::eUndefined, vk::ImageLayout::eGeneral,
+						vk::PipelineStageFlagBits::eTopOfPipe,
+						vk::AccessFlags(vk::AccessFlagBits::eNone),
+						vk::PipelineStageFlagBits::eComputeShader,
+						vk::AccessFlags(vk::AccessFlagBits::eShaderWrite),
+						vk::ImageAspectFlagBits::eColor, 0, VK_REMAINING_MIP_LEVELS);
+					imageBarrier(commandBuffer, hzbMinImage,
 						vk::ImageLayout::eUndefined, vk::ImageLayout::eGeneral,
 						vk::PipelineStageFlagBits::eTopOfPipe,
 						vk::AccessFlags(vk::AccessFlagBits::eNone),
@@ -3116,11 +3351,19 @@ namespace Fish {
 					const HzbBuildPush push{ level, srcW, srcH, dstW, dstH };
 					commandBuffer.pushConstants<HzbBuildPush>(m_PipelineCache->layout(),
 						vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment |
-							vk::ShaderStageFlagBits::eCompute, 0, push);
+							vk::ShaderStageFlagBits::eCompute |
+							vk::ShaderStageFlagBits::eTaskEXT | vk::ShaderStageFlagBits::eMeshEXT, 0, push);
 					counters.pushConstantCalls++;
 					commandBuffer.dispatch((dstW + 7) / 8, (dstH + 7) / 8, 1);
 					if (level + 1 < mipCount) {
 						imageBarrier(commandBuffer, hzbImage,
+							vk::ImageLayout::eGeneral, vk::ImageLayout::eGeneral,
+							vk::PipelineStageFlagBits::eComputeShader,
+							vk::AccessFlags(vk::AccessFlagBits::eShaderWrite),
+							vk::PipelineStageFlagBits::eComputeShader,
+							vk::AccessFlags(vk::AccessFlagBits::eShaderRead),
+							vk::ImageAspectFlagBits::eColor, level, 1);
+						imageBarrier(commandBuffer, hzbMinImage,
 							vk::ImageLayout::eGeneral, vk::ImageLayout::eGeneral,
 							vk::PipelineStageFlagBits::eComputeShader,
 							vk::AccessFlags(vk::AccessFlagBits::eShaderWrite),
@@ -3133,7 +3376,14 @@ namespace Fish {
 					vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal,
 					vk::PipelineStageFlagBits::eComputeShader,
 					vk::AccessFlags(vk::AccessFlagBits::eShaderWrite),
+					vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTaskShaderEXT | vk::PipelineStageFlagBits::eMeshShaderEXT,
+					vk::AccessFlags(vk::AccessFlagBits::eShaderRead),
+					vk::ImageAspectFlagBits::eColor, 0, VK_REMAINING_MIP_LEVELS);
+				imageBarrier(commandBuffer, hzbMinImage,
+					vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal,
 					vk::PipelineStageFlagBits::eComputeShader,
+					vk::AccessFlags(vk::AccessFlagBits::eShaderWrite),
+					vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTaskShaderEXT | vk::PipelineStageFlagBits::eMeshShaderEXT,
 					vk::AccessFlags(vk::AccessFlagBits::eShaderRead),
 					vk::ImageAspectFlagBits::eColor, 0, VK_REMAINING_MIP_LEVELS);
 				m_HzbHasContent = true;
@@ -3144,88 +3394,21 @@ namespace Fish {
 						*frame.timestampQueryPool(), 4);
 				}
 
-				// ---- 阶段 2:本帧 HZB 收紧,遍历名单 A 槽位,写名单 B ----
+				// ---- 名单 B 计数清零(主 pass task 会把通过本帧 HZB 的实例写进 B) ----
 				commandBuffer.fillBuffer(*gpuFrame.meshCounts.getHandle(),
 					countsStride, meshCountsBytes, 0);
 				bufferBarrier(commandBuffer, *gpuFrame.meshCounts.getHandle(),
 					vk::PipelineStageFlagBits::eTransfer,
 					vk::AccessFlags(vk::AccessFlagBits::eTransferWrite),
-					vk::PipelineStageFlagBits::eComputeShader,
+					vk::PipelineStageFlagBits::eTaskShaderEXT | vk::PipelineStageFlagBits::eMeshShaderEXT,
 					vk::AccessFlags(vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite),
 					countsStride, meshCountsBytes);
-
-				commandBuffer.bindPipeline(vk::PipelineBindPoint::eCompute, *phase2Pipeline);
-				counters.pipelineBinds++;
-				commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eCompute,
-					m_PipelineCache->layout(), k_GpuDrivenSet, *gpuFrame.finalDescriptorSet, dynamicOffsets);
-				commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eCompute,
-					m_PipelineCache->layout(), k_HZBSet, *m_HzbCullSets[frameSlot], dynamicOffsets);
-				counters.descriptorSetBinds += 2;
-				commandBuffer.dispatch(cullGroups, 1, 1);
-
-				bufferBarrier(commandBuffer, *gpuFrame.meshCounts.getHandle(),
-					vk::PipelineStageFlagBits::eComputeShader,
-					vk::AccessFlags(vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite),
-					vk::PipelineStageFlagBits::eComputeShader,
-					vk::AccessFlags(vk::AccessFlagBits::eShaderRead),
-					countsStride, meshCountsBytes);
-
-				commandBuffer.bindPipeline(vk::PipelineBindPoint::eCompute, *finalizePipeline);
-				counters.pipelineBinds++;
-				commandBuffer.dispatch(finalizeGroups, 1, 1);
-
-				bufferBarrier(commandBuffer, *gpuFrame.commands.getHandle(),
-					vk::PipelineStageFlagBits::eComputeShader,
-					vk::AccessFlags(vk::AccessFlagBits::eShaderWrite),
-					vk::PipelineStageFlagBits::eDrawIndirect,
-					vk::AccessFlags(vk::AccessFlagBits::eIndirectCommandRead),
-					commandStride, commandBytes);
-				bufferBarrier(commandBuffer, *gpuFrame.visibleIds.getHandle(),
-					vk::PipelineStageFlagBits::eComputeShader,
-					vk::AccessFlags(vk::AccessFlagBits::eShaderWrite),
-					vk::PipelineStageFlagBits::eVertexShader,
-					vk::AccessFlags(vk::AccessFlagBits::eShaderRead),
-					visibleStride, visibleIdsBytes);
 
 				if (frame.HasTimestamps()) {
 					commandBuffer.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe,
 						*frame.timestampQueryPool(), 5);
 				}
 				wroteHzbTimestamps = true;
-
-				// 异步回读:[最终 counts(B)][最终 commands(B)][名单 A counts]
-				if (diag.Active()) {
-					bufferBarrier(commandBuffer, *gpuFrame.meshCounts.getHandle(),
-						vk::PipelineStageFlagBits::eComputeShader,
-						vk::AccessFlags(vk::AccessFlagBits::eShaderWrite),
-						vk::PipelineStageFlagBits::eTransfer,
-						vk::AccessFlags(vk::AccessFlagBits::eTransferRead),
-						countsStride, meshCountsBytes);
-					bufferBarrier(commandBuffer, *gpuFrame.commands.getHandle(),
-						vk::PipelineStageFlagBits::eComputeShader,
-						vk::AccessFlags(vk::AccessFlagBits::eShaderWrite),
-						vk::PipelineStageFlagBits::eTransfer,
-						vk::AccessFlags(vk::AccessFlagBits::eTransferRead),
-						commandStride, commandBytes);
-					bufferBarrier(commandBuffer, *gpuFrame.meshCounts.getHandle(),
-						vk::PipelineStageFlagBits::eComputeShader,
-						vk::AccessFlags(vk::AccessFlagBits::eShaderWrite),
-						vk::PipelineStageFlagBits::eTransfer,
-						vk::AccessFlags(vk::AccessFlagBits::eTransferRead),
-						0, meshCountsBytes);
-					commandBuffer.copyBuffer(*gpuFrame.meshCounts.getHandle(),
-						*gpuFrame.readback.getHandle(),
-						vk::BufferCopy{ .srcOffset = countsStride, .dstOffset = 0, .size = meshCountsBytes });
-					commandBuffer.copyBuffer(*gpuFrame.commands.getHandle(),
-						*gpuFrame.readback.getHandle(),
-						vk::BufferCopy{ .srcOffset = commandStride, .dstOffset = meshCountsBytes, .size = commandBytes });
-					commandBuffer.copyBuffer(*gpuFrame.meshCounts.getHandle(),
-						*gpuFrame.readback.getHandle(),
-						vk::BufferCopy{ .srcOffset = 0, .dstOffset = meshCountsBytes + commandBytes,
-							.size = meshCountsBytes });
-					gpuFrame.lastRecordedFrame = m_FrameNumber;
-					gpuFrame.lastRecordedHzbOn = true;
-				}
 
 				// 深度从只读转回附件,给主 pass 复用预 pass 写好的深度。
 				transitionSwapImage(commandBuffer, depthImage,
@@ -3405,46 +3588,101 @@ namespace Fish {
 					FS_CORE_ASSERT(instance.shader == items.front().shader,
 						"间接绘制要求所有实例共用同一个材质 shader");
 
-				PipelineDesc desc{
-					.vertexModule   = shader->module(),
-					.fragmentModule = shader->module(),
-					.vertexEntry    = shader->vertexEntry(),
-					.fragmentEntry  = shader->fragmentEntry(),
-					.vertexStride   = k_MeshVertexStride,
-					.colorFormat    = vk::Format::eR16G16B16A16Sfloat,
-					.depthFormat    = m_SwapChain.GetDepthFormat()
-				};
-				vk::raii::Pipeline& pipeline = m_PipelineCache->GetOrCreate(desc, shader->vertexInput());
-				commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline);
-				counters.pipelineBinds++;
-				if (counters.pipelineBinds > 1)
-					counters.pipelineSwitches++;
-
 				const uint32_t dynamicOffsets[1] = { 0 };
 				vk::raii::DescriptorSet& mainSet = hzbOn ? gpuFrame.finalDescriptorSet : gpuFrame.descriptorSet;
-				commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
-					m_PipelineCache->layout(), k_GpuDrivenSet, *mainSet, dynamicOffsets);
-				counters.descriptorSetBinds++;
 
-				// 所有 mesh 共用一份顶点/索引缓冲,这里只绑一次。
-				commandBuffer.bindVertexBuffers(0, *m_MeshVertexBuffer.getHandle(), { 0 });
-				commandBuffer.bindIndexBuffer(*m_MeshIndexBuffer.getHandle(), 0,
-					vk::IndexType::eUint32);
+				if (hzbOn) {
+					// HZB ON:主 pass 走 task(簇剔除)+ mesh(解码/输出 lit 属性)+ lit 的 fragMain。
+					auto mainTask = std::dynamic_pointer_cast<VulkanShader>(m_MainTaskShader);
+					auto mainMesh = std::dynamic_pointer_cast<VulkanShader>(m_MainMeshShader);
+					FS_CORE_ASSERT(mainTask && mainTask->hasTask(), "MainTask shader 不是 task 模块");
+					FS_CORE_ASSERT(mainMesh && mainMesh->isMesh(), "MainMesh shader 不是 mesh 模块");
+					FS_CORE_ASSERT(*m_ClusterSet != nullptr, "cluster 描述符集尚未创建");
+					const PipelineDesc meshDesc{
+						.fragmentModule = shader->module(),
+						.fragmentEntry  = shader->fragmentEntry(),
+						.taskModule     = mainTask->module(),
+						.meshModule     = mainMesh->module(),
+						.taskEntry      = mainTask->taskEntry(),
+						.meshEntry      = mainMesh->meshEntry(),
+						.colorFormat    = vk::Format::eR16G16B16A16Sfloat,
+						.depthFormat    = m_SwapChain.GetDepthFormat()
+					};
+					vk::raii::Pipeline& pipeline = m_PipelineCache->GetOrCreateMesh(meshDesc);
+					commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline);
+					counters.pipelineBinds++;
+					if (counters.pipelineBinds > 1)
+						counters.pipelineSwitches++;
+					commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
+						m_PipelineCache->layout(), k_GpuDrivenSet, *mainSet, dynamicOffsets);
+					commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
+						m_PipelineCache->layout(), k_HZBSet, *m_HzbCullSets[frameSlot], dynamicOffsets);
+					commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
+						m_PipelineCache->layout(), k_ClusterSet, *m_ClusterSet, nullptr);
+					counters.descriptorSetBinds += 3;
+					// 名单 B 按槽位铺满总实例数,一个 task 工作组对应一个槽位;空槽内直接发 0 组。
+					commandBuffer.drawMeshTasksEXT(static_cast<uint32_t>(items.size()), 1, 1);
+					counters.mainDraws += 1;
+					counters.mainInstances = m_CullStatsValid ? m_CullVisible : 0;
+					counters.drawnMain += 1;
+					CoveragePoints::RenderMeshPath.Hit();
+				}
+				else {
+					PipelineDesc desc{
+						.vertexModule   = shader->module(),
+						.fragmentModule = shader->module(),
+						.vertexEntry    = shader->vertexEntry(),
+						.fragmentEntry  = shader->fragmentEntry(),
+						.vertexStride   = k_MeshVertexStride,
+						.colorFormat    = vk::Format::eR16G16B16A16Sfloat,
+						.depthFormat    = m_SwapChain.GetDepthFormat()
+					};
+					vk::raii::Pipeline& pipeline = m_PipelineCache->GetOrCreate(desc, shader->vertexInput());
+					commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline);
+					counters.pipelineBinds++;
+					if (counters.pipelineBinds > 1)
+						counters.pipelineSwitches++;
+					commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
+						m_PipelineCache->layout(), k_GpuDrivenSet, *mainSet, dynamicOffsets);
+					counters.descriptorSetBinds++;
 
-				const uint32_t meshCount = static_cast<uint32_t>(m_Meshes.size());
-				const vk::DeviceSize commandOffset = hzbOn
-					? AlignStorageRegion(static_cast<vk::DeviceSize>(meshCount) * sizeof(vk::DrawIndexedIndirectCommand))
-					: 0;
-				commandBuffer.drawIndexedIndirect(*gpuFrame.commands.getHandle(), commandOffset,
-					meshCount, static_cast<uint32_t>(sizeof(vk::DrawIndexedIndirectCommand)));
-				counters.mainDraws += meshCount;
-				// GPU 回读的真实可见数(滞后 k_MaxFramesInFlight 帧);前两帧没有值,记 0=没测。
-				// 提交上限(10,016)看 input_items 列。
-				counters.mainInstances = m_CullStatsValid ? m_CullVisible : 0;
-				counters.drawnMain += meshCount;
-				counters.indexedDraws += meshCount;
-				CoveragePoints::RenderMeshPath.Hit();
-				CoveragePoints::RenderIndexed.Hit();
+					commandBuffer.bindVertexBuffers(0, *m_ClusterVertexBuffer.getHandle(), { 0 });
+					commandBuffer.bindIndexBuffer(*m_LegacyIndexBuffer.getHandle(), 0,
+						vk::IndexType::eUint32);
+
+					const uint32_t meshCount = static_cast<uint32_t>(m_Meshes.size());
+					commandBuffer.drawIndexedIndirect(*gpuFrame.commands.getHandle(), 0,
+						meshCount, static_cast<uint32_t>(sizeof(vk::DrawIndexedIndirectCommand)));
+					counters.mainDraws += meshCount;
+					counters.mainInstances = m_CullStatsValid ? m_CullVisible : 0;
+					counters.drawnMain += meshCount;
+					counters.indexedDraws += meshCount;
+					CoveragePoints::RenderMeshPath.Hit();
+					CoveragePoints::RenderIndexed.Hit();
+				}
+
+				// mesh 管线接入冒烟测试:task -> mesh -> fragment,画一个小三角形。
+				if (m_MeshSmokeTest && m_MeshSmokeShader) {
+					auto smokeShader = std::dynamic_pointer_cast<VulkanShader>(m_MeshSmokeShader);
+					if (smokeShader && smokeShader->isMesh()) {
+						const PipelineDesc smokeDesc{
+							.fragmentModule = smokeShader->module(),
+							.fragmentEntry  = smokeShader->fragmentEntry(),
+							.taskModule     = smokeShader->hasTask() ? smokeShader->module() : vk::ShaderModule{},
+							.meshModule     = smokeShader->module(),
+							.taskEntry      = smokeShader->taskEntry(),
+							.meshEntry      = smokeShader->meshEntry(),
+							.colorFormat    = vk::Format::eR16G16B16A16Sfloat,
+							.depthFormat    = m_SwapChain.GetDepthFormat()
+						};
+						vk::raii::Pipeline& smokePipeline = m_PipelineCache->GetOrCreateMesh(smokeDesc);
+						commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *smokePipeline);
+						counters.pipelineBinds++;
+						commandBuffer.setCullMode(vk::CullModeFlagBits::eNone);
+						commandBuffer.drawMeshTasksEXT(1, 1, 1);
+						commandBuffer.setCullMode(vk::CullModeFlagBits::eBack);
+					}
+				}
 			}
 		}
 
@@ -3457,6 +3695,29 @@ namespace Fish {
 		if (frame.HasTimestamps()) {
 			commandBuffer.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe,
 				*frame.timestampQueryPool(), 6);
+		}
+
+		// HZB ON:主 pass task 已经把名单 B(counts/visibleIds)写好了,异步回读在渲染结束后录。
+		if (hzbOn && diag.Active()) {
+			GpuDrivenFrame& gf = m_GpuDrivenFrames[frameSlot];
+			const vk::DeviceSize cBytes =
+				static_cast<vk::DeviceSize>(m_Meshes.size()) * sizeof(uint32_t);
+			const vk::DeviceSize cmdBytes =
+				static_cast<vk::DeviceSize>(m_Meshes.size()) * sizeof(vk::DrawIndexedIndirectCommand);
+			const vk::DeviceSize cStride = AlignStorageRegion(cBytes);
+			bufferBarrier(commandBuffer, *gf.meshCounts.getHandle(),
+				vk::PipelineStageFlagBits::eTaskShaderEXT | vk::PipelineStageFlagBits::eMeshShaderEXT,
+				vk::AccessFlags(vk::AccessFlagBits::eShaderWrite),
+				vk::PipelineStageFlagBits::eTransfer,
+				vk::AccessFlags(vk::AccessFlagBits::eTransferRead),
+				cStride, cBytes);
+			// [最终 counts(B)][commands(占位,主 task 不写)][名单 A counts]
+			commandBuffer.copyBuffer(*gf.meshCounts.getHandle(), *gf.readback.getHandle(),
+				vk::BufferCopy{ .srcOffset = cStride, .dstOffset = 0, .size = cBytes });
+			commandBuffer.copyBuffer(*gf.meshCounts.getHandle(), *gf.readback.getHandle(),
+				vk::BufferCopy{ .srcOffset = 0, .dstOffset = cBytes + cmdBytes, .size = cBytes });
+			gf.lastRecordedFrame = m_FrameNumber;
+			gf.lastRecordedHzbOn = true;
 		}
 
 		// ---- post pass 1:16F 线性 -> 阈值 + 降采样,写 bloomHalf ----
@@ -3533,7 +3794,7 @@ namespace Fish {
 		commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
 			m_PipelineCache->layout(), k_TextureSet, *m_TextureTableSet, nullptr);
 		commandBuffer.pushConstants<PostPushConstants>(m_PipelineCache->layout(),
-			vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eCompute, 0, postPush);
+			vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eCompute | vk::ShaderStageFlagBits::eTaskEXT | vk::ShaderStageFlagBits::eMeshEXT, 0, postPush);
 		commandBuffer.draw(3, 1, 0, 0);
 
 		counters.pipelineBinds++;
@@ -3604,7 +3865,7 @@ namespace Fish {
 		commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
 			m_PipelineCache->layout(), k_TextureSet, *m_TextureTableSet, nullptr);
 		commandBuffer.pushConstants<PostPushConstants>(m_PipelineCache->layout(),
-			vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eCompute, 0, postPush);
+			vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eCompute | vk::ShaderStageFlagBits::eTaskEXT | vk::ShaderStageFlagBits::eMeshEXT, 0, postPush);
 		commandBuffer.draw(3, 1, 0, 0);
 
 		counters.pipelineBinds++;
@@ -3667,7 +3928,7 @@ namespace Fish {
 		commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
 			m_PipelineCache->layout(), k_TextureSet, *m_TextureTableSet, nullptr);
 		commandBuffer.pushConstants<PostPushConstants>(m_PipelineCache->layout(),
-			vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eCompute, 0, postPush);
+			vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eCompute | vk::ShaderStageFlagBits::eTaskEXT | vk::ShaderStageFlagBits::eMeshEXT, 0, postPush);
 		commandBuffer.draw(3, 1, 0, 0);
 
 		counters.pipelineBinds++;
@@ -3730,7 +3991,7 @@ namespace Fish {
 		commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
 			m_PipelineCache->layout(), k_TextureSet, *m_TextureTableSet, nullptr);
 		commandBuffer.pushConstants<PostPushConstants>(m_PipelineCache->layout(),
-			vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eCompute, 0, postPush);
+			vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eCompute | vk::ShaderStageFlagBits::eTaskEXT | vk::ShaderStageFlagBits::eMeshEXT, 0, postPush);
 		commandBuffer.draw(3, 1, 0, 0);
 
 		counters.pipelineBinds++;

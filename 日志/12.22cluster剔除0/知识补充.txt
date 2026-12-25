@@ -1,0 +1,20 @@
+1.
+cluster是什么:一小块共享顶点的三角形集合。常用规模是 ≤ 64 个顶点、≤ 124 个三角形
+每个 cluster 带一份包围数据：包围球或 AABB、法线锥（normal cone）、以及局部顶点/索引数据
+
+2.
+Task Shader 和 Mesh Shader:
+前置:VS/FS/光栅化都是对数据的操作而不是真正的绘制上屏的操作,操作后的数据默认暂存在硬件寄存器/cache中,下一个阶段直接用
+Task Shader 和 Mesh Shader取代的IA(输入装配)和VS阶段
+
+3.
+Task Shader 和 Mesh Shader的启动dispatch,和taskshader派发meshshader任务:
+和之前的computeshader做类比,一个线程在shader里面的工作(比如computesShader一个线程负责一个实例)是可编程的,computeshader的workgroup的概念只是一群线程的集合,但是Taskshader里,一个 task 工作组只做一次 DispatchMesh 决策，组内 N 个线程是在为同一个决策服务，而不是 N 个独立决策,一般来说一个 task 工作组负责一个实例,10,048 个实例就是 10,048 个 task 工作组,每一个线程测一个簇,最后整组汇总出可见簇数 n，发一次 DispatchMesh(n,1,1,payload)。
+mesh shader 的工作组数发出来多少就是多少:
+task 的 DispatchMesh(n) 发出 n 个，meshshader就启动 n 个,每个 mesh 工作组 N=64 或 128 线程合作产出一个簇的 V 个顶点和 T 个三角形,N 个线程是一个合作单位，不是 N 个独立单元
+
+4.
+我在想,引入cluster之后,哪一个层的最小单元变了
+instance 始终是场景放置的单位，mesh 始终是资产单位，cluster 是执行单位
+引入 cluster 后，最小绘制/几何批次单元从 mesh 变成 cluster；mesh 不再是绘制单元，但仍然承担资产共享、构建边界、调度分组和 LOD 根的职责
+instance粒度不变，因为变换、每实例属性、实例化复用和第一级剔除都在它这一层。三级各管一件事：instance 管「在哪、哪份外观」，mesh 管「有哪些簇、怎么共享」，cluster 管「这次画哪 128 个三角形」。

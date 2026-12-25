@@ -1,0 +1,6 @@
+现在的lod和nanite的lod差了什么
+现在的管线和nanite的管线差了什么,和forword+管线差了什么
+TODO
+克隆之前的版本做baseline
+阴影方面改动(cluster)和跳过点光源阴影绘制的算法
+测数据对比记录

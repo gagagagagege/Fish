@@ -43,9 +43,13 @@ namespace Fish {
 		return a.vertexModule == b.vertexModule
 			&& a.fragmentModule == b.fragmentModule
 			&& a.computeModule == b.computeModule
+			&& a.taskModule == b.taskModule
+			&& a.meshModule == b.meshModule
 			&& a.vertexEntry == b.vertexEntry
 			&& a.fragmentEntry == b.fragmentEntry
 			&& a.computeEntry == b.computeEntry
+			&& a.taskEntry == b.taskEntry
+			&& a.meshEntry == b.meshEntry
 			&& a.vertexStride == b.vertexStride
 			&& a.topology == b.topology
 			&& a.samples == b.samples
@@ -60,9 +64,13 @@ namespace Fish {
 		HashCombine(seed, std::hash<uint64_t>{}(HandleKey(desc.vertexModule)));
 		HashCombine(seed, std::hash<uint64_t>{}(HandleKey(desc.fragmentModule)));
 		HashCombine(seed, std::hash<uint64_t>{}(HandleKey(desc.computeModule)));
+		HashCombine(seed, std::hash<uint64_t>{}(HandleKey(desc.taskModule)));
+		HashCombine(seed, std::hash<uint64_t>{}(HandleKey(desc.meshModule)));
 		HashCombine(seed, std::hash<std::string_view>{}(desc.vertexEntry));
 		HashCombine(seed, std::hash<std::string_view>{}(desc.fragmentEntry));
 		HashCombine(seed, std::hash<std::string_view>{}(desc.computeEntry));
+		HashCombine(seed, std::hash<std::string_view>{}(desc.taskEntry));
+		HashCombine(seed, std::hash<std::string_view>{}(desc.meshEntry));
 		HashCombine(seed, std::hash<uint32_t>{}(desc.vertexStride));
 		HashCombine(seed, std::hash<int>{}(static_cast<int>(desc.topology)));
 		HashCombine(seed, std::hash<int>{}(static_cast<int>(desc.samples)));
@@ -129,7 +137,10 @@ namespace Fish {
 			return inserted.first->second;
 		}
 
-		const VulkanVertexInput vertexInput = BuildVertexInput(reflectedVertexInput, desc.vertexStride);
+		const bool isMesh = desc.meshModule != nullptr;
+		const VulkanVertexInput vertexInput = isMesh
+			? VulkanVertexInput{}
+			: BuildVertexInput(reflectedVertexInput, desc.vertexStride);
 
 		// 深度-only 的管线(阴影 pass)没有颜色附件。colorFormat 用 eUndefined
 		// 表示这一条;此时 count 必须是 0,不能传一个 Undefined 格式进去。
@@ -140,11 +151,31 @@ namespace Fish {
 		// 拷成 string 只在建新管线时走一次,不在查找路径上。
 		const std::string vertexEntry(desc.vertexEntry);
 		const std::string fragmentEntry(desc.fragmentEntry);
+		const std::string taskEntry(desc.taskEntry);
+		const std::string meshEntry(desc.meshEntry);
 
-		vk::PipelineShaderStageCreateInfo shaderStages[] = {
-			{ .stage = vk::ShaderStageFlagBits::eVertex,   .module = desc.vertexModule,   .pName = vertexEntry.c_str() },
-			{ .stage = vk::ShaderStageFlagBits::eFragment, .module = hasFragment ? desc.fragmentModule : vk::ShaderModule{}, .pName = fragmentEntry.c_str() }
-		};
+		vk::PipelineShaderStageCreateInfo shaderStages[3]{};
+		uint32_t stageCount = 0;
+		if (isMesh) {
+			if (desc.taskModule != nullptr) {
+				shaderStages[stageCount++] = { .stage = vk::ShaderStageFlagBits::eTaskEXT,
+					.module = desc.taskModule, .pName = taskEntry.c_str() };
+			}
+			shaderStages[stageCount++] = { .stage = vk::ShaderStageFlagBits::eMeshEXT,
+				.module = desc.meshModule, .pName = meshEntry.c_str() };
+			if (hasFragment) {
+				shaderStages[stageCount++] = { .stage = vk::ShaderStageFlagBits::eFragment,
+					.module = desc.fragmentModule, .pName = fragmentEntry.c_str() };
+			}
+		}
+		else {
+			shaderStages[stageCount++] = { .stage = vk::ShaderStageFlagBits::eVertex,
+				.module = desc.vertexModule, .pName = vertexEntry.c_str() };
+			if (hasFragment) {
+				shaderStages[stageCount++] = { .stage = vk::ShaderStageFlagBits::eFragment,
+					.module = desc.fragmentModule, .pName = fragmentEntry.c_str() };
+			}
+		}
 
 		vk::PipelineVertexInputStateCreateInfo vertexInputInfo{};
 		vertexInputInfo.vertexBindingDescriptionCount = static_cast<uint32_t>(vertexInput.bindings.size());
@@ -218,7 +249,7 @@ namespace Fish {
 
 		vk::GraphicsPipelineCreateInfo pipelineInfo{};
 		pipelineInfo.pNext = &renderingCreateInfo;
-		pipelineInfo.stageCount = hasFragment ? 2u : 1u;
+		pipelineInfo.stageCount = stageCount;
 		pipelineInfo.pStages = shaderStages;
 		pipelineInfo.pVertexInputState = &vertexInputInfo;
 		pipelineInfo.pInputAssemblyState = &inputAssembly;
@@ -244,6 +275,11 @@ namespace Fish {
 
 		auto inserted = m_pipelines.emplace(desc, std::move(pipeline));
 		return inserted.first->second;
+	}
+
+	vk::raii::Pipeline& PipelineCache::GetOrCreateMesh(const PipelineDesc& desc)
+	{
+		return GetOrCreate(desc, ReflectedVertexInput{});
 	}
 
 	vk::raii::Pipeline& PipelineCache::GetOrCreateCompute(vk::ShaderModule computeModule,

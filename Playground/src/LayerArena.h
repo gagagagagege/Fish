@@ -39,6 +39,9 @@ private:
 		const glm::vec3& emissive = glm::vec3(0.0f));
 
 	void BuildArena();
+	void BuildCameraPath();
+	void UpdateCameraPath(float dt);
+	glm::vec3 EvaluateCameraPosition(float distance) const;
 
 private:
 	Fish::Ref<Fish::Shader> m_LitShader;
@@ -50,4 +53,13 @@ private:
 
 	Fish::PerspectiveCameraController m_CameraController;
 	Fish::CameraId                    m_MainCameraId = Fish::k_InvalidCameraId;
+
+	// 相机自动巡游(沿外墙内侧绕圈,始终看向地图中心)。
+	bool                     m_CameraMotion = true;
+	float                    m_CameraSpeed  = 15.0f;   // m/s(与手动飞行相机 k_MoveSpeed 一致)
+	float                    m_PathTime     = 0.0f;
+	float                    m_MinPieceHeight = 2.0f;   // 世界空间,最小棋子的高度
+	std::vector<glm::vec2>   m_PathSamples;             // 闭合路径采样点 (x,z)
+	std::vector<float>       m_PathCumulative;          // 累计弧长
+	float                    m_PathLength = 0.0f;
 };

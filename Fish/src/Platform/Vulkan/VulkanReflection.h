@@ -59,6 +59,11 @@ namespace Fish {
 	// 模块里有没有 compute 入口。有就写进 outEntry 并返回 true。
 	bool ReflectComputeEntry(const std::vector<uint32_t>& spirv, std::string& outEntry);
 
+	// 模块里有没有 mesh 或 task 入口;有则返回 true 并填 outMeshEntry / outTaskEntry(空串=没有)。
+	// 只支持单个 mesh 入口 / 至多一个 task 入口。task-only 模块返回 true 且 outMeshEntry 为空。
+	bool ReflectMeshEntries(const std::vector<uint32_t>& spirv,
+		std::string& outMeshEntry, std::string& outTaskEntry);
+
 	struct VulkanVertexInput
 	{
 		std::vector<vk::VertexInputBindingDescription>   bindings;

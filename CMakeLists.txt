@@ -260,3 +260,28 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/Tests/DiagnosticsSmokeTest.cpp")
         VS_DEBUGGER_WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     )
 endif()
+
+# =========================================================
+# 5. 离线 cluster 烘焙工具（不参与运行时渲染）
+# =========================================================
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/Tools/ClusterCook.cpp")
+    # 只给离线工具链 meshoptimizer 源码(不经 add_subdirectory,避免它的 /W4 全局选项)。
+    file(GLOB MESHOPT_SOURCES "Fish/vendor/meshoptimizer/src/*.cpp")
+    add_executable(ClusterCook
+        Tools/ClusterCook.cpp
+        Fish/src/Renderer/MeshClustering.cpp
+        ${MESHOPT_SOURCES}
+    )
+    target_include_directories(ClusterCook PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/Fish/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/Fish/vendor/meshoptimizer/src
+    )
+    target_compile_definitions(ClusterCook PRIVATE GLM_FORCE_DEPTH_ZERO_TO_ONE)
+    if(MSVC)
+        target_compile_options(ClusterCook PRIVATE /utf-8)
+    endif()
+    target_link_libraries(ClusterCook PRIVATE assimp glm::glm)
+    set_target_properties(ClusterCook PROPERTIES
+        VS_DEBUGGER_WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+endif()

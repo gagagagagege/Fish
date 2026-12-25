@@ -48,13 +48,12 @@ namespace Fish {
 
 		// pipeline statistics 是可选 feature,设备创建时只在支持时才打开。
 		if (context->physicalDevice.getFeatures().pipelineStatisticsQuery) {
+			// 只用和 mesh shader 兼容的统计位:INPUT_ASSEMBLY_* / VERTEX_SHADER_INVOCATIONS
+			// 在 mesh 绘制激活时被禁止(VUID-vkCmdDrawMeshTasksEXT-pipelineStatistics-07076)。
 			vk::QueryPoolCreateInfo statisticsInfo{
 				.queryType = vk::QueryType::ePipelineStatistics,
 				.queryCount = 1,
 				.pipelineStatistics =
-					vk::QueryPipelineStatisticFlagBits::eInputAssemblyVertices |
-					vk::QueryPipelineStatisticFlagBits::eInputAssemblyPrimitives |
-					vk::QueryPipelineStatisticFlagBits::eVertexShaderInvocations |
 					vk::QueryPipelineStatisticFlagBits::eFragmentShaderInvocations |
 					vk::QueryPipelineStatisticFlagBits::eComputeShaderInvocations };
 			m_statisticsQueryPool = vk::raii::QueryPool(context->device, statisticsInfo);
