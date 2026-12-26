@@ -108,7 +108,10 @@ namespace Fish::Diagnostics {
 				"pipeline_binds", "pipeline_switches", "descriptor_binds", "push_constants",
 				"barriers", "upload_bytes", "buffer_reallocations",
 				"gpu_valid", "input_vertices", "input_primitives", "vs_invocations",
-				"fs_invocations", "cs_invocations", "occlusion_samples", "indirect_draw_count" });
+				"fs_invocations", "cs_invocations", "occlusion_samples", "indirect_draw_count",
+				"gpu_shadow_compute_ns", "gpu_shadow_cascade0_ns", "gpu_shadow_cascade1_ns",
+				"gpu_shadow_cascade2_ns", "gpu_shadow_point0_ns", "gpu_shadow_point1_ns",
+				"gpu_shadow_point2_ns", "gpu_shadow_point3_ns" });
 		}
 
 		void WriteFrameRow(std::ofstream& out, const FrameRecord& frame)
@@ -168,7 +171,15 @@ namespace Fish::Diagnostics {
 				std::to_string(g.fragmentShaderInvocations),
 				std::to_string(g.computeShaderInvocations),
 				std::to_string(g.occlusionSamples),
-				std::to_string(g.indirectDrawCount) });
+				std::to_string(g.indirectDrawCount),
+				std::to_string(t.gpuShadowComputeNs),
+				std::to_string(t.gpuShadowCascadeNs[0]),
+				std::to_string(t.gpuShadowCascadeNs[1]),
+				std::to_string(t.gpuShadowCascadeNs[2]),
+				std::to_string(t.gpuShadowPointNs[0]),
+				std::to_string(t.gpuShadowPointNs[1]),
+				std::to_string(t.gpuShadowPointNs[2]),
+				std::to_string(t.gpuShadowPointNs[3]) });
 		}
 
 		void WriteBuildInfo(JsonWriter& writer, const BuildInfo& build)
@@ -735,6 +746,14 @@ namespace Fish::Diagnostics {
 		ProfilePlot("Frame/PresentNs", static_cast<int64_t>(record.timings.presentNs));
 		ProfilePlot("Frame/GpuTotalNs", static_cast<int64_t>(record.timings.gpuTotalNs));
 		ProfilePlot("Frame/GpuShadowNs", static_cast<int64_t>(record.timings.gpuShadowNs));
+		ProfilePlot("Frame/GpuShadowComputeNs", static_cast<int64_t>(record.timings.gpuShadowComputeNs));
+		ProfilePlot("Frame/GpuShadowCascade0Ns", static_cast<int64_t>(record.timings.gpuShadowCascadeNs[0]));
+		ProfilePlot("Frame/GpuShadowCascade1Ns", static_cast<int64_t>(record.timings.gpuShadowCascadeNs[1]));
+		ProfilePlot("Frame/GpuShadowCascade2Ns", static_cast<int64_t>(record.timings.gpuShadowCascadeNs[2]));
+		ProfilePlot("Frame/GpuShadowPoint0Ns", static_cast<int64_t>(record.timings.gpuShadowPointNs[0]));
+		ProfilePlot("Frame/GpuShadowPoint1Ns", static_cast<int64_t>(record.timings.gpuShadowPointNs[1]));
+		ProfilePlot("Frame/GpuShadowPoint2Ns", static_cast<int64_t>(record.timings.gpuShadowPointNs[2]));
+		ProfilePlot("Frame/GpuShadowPoint3Ns", static_cast<int64_t>(record.timings.gpuShadowPointNs[3]));
 		ProfilePlot("Frame/GpuMainComputeNs", static_cast<int64_t>(record.timings.gpuMainComputeNs));
 		ProfilePlot("Frame/GpuMainPassNs", static_cast<int64_t>(record.timings.gpuMainPassNs));
 		ProfilePlot("Frame/GpuPostNs", static_cast<int64_t>(record.timings.gpuPostNs));

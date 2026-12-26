@@ -2646,16 +2646,19 @@ namespace Fish {
 		// 等过这一槽的 fence 之后,上一轮写进去的时间戳才可读。读的是"上一轮"
 		// 的 GPU 时间 —— GPU 通常比 CPU 慢一两帧,这是时间戳查询的固有延迟。
 		if (diag.Active() && frame.HasTimestamps() && frame.TimestampPending()) {
-			// 8 个时间戳:帧首 / 阴影段结束 / 阶段1 结束 / 预 pass 结束 /
-			// HZB build 结束 / 阶段2 结束 / 主 pass 结束 / 帧尾。
-			uint64_t values[8] = {};
+			// 16 个时间戳:0..7 = 帧首 / 阴影段结束 / 阶段1 结束 / 预 pass 结束 /
+			// HZB build 结束 / 阶段2 结束 / 主 pass 结束 / 帧尾;
+			// 8 = 阴影剔除 compute 结束;9..11 = 级联 0..2 结束;12..15 = 点光 0..3 结束。
+			const uint8_t shadowMask = m_ShadowTimestampMask[frameSlot];
+			uint64_t values[k_TimestampQueryCount] = {};
 			const vk::Result queryResult = frame.timestampQueryPool().getResults(
-				0, 8, sizeof(values), values, sizeof(uint64_t), vk::QueryResultFlagBits::e64);
+				0, k_TimestampQueryCount, sizeof(values), values, sizeof(uint64_t),
+				vk::QueryResultFlagBits::e64);
 			if (queryResult == vk::Result::eSuccess) {
 				const uint32_t validBits = frame.TimestampValidBits();
 				const uint64_t mask = validBits >= 64 ? ~0ull : ((1ull << validBits) - 1ull);
-				uint64_t ticks[8];
-				for (int i = 0; i < 8; ++i)
+				uint64_t ticks[k_TimestampQueryCount];
+				for (uint32_t i = 0; i < k_TimestampQueryCount; ++i)
 					ticks[i] = values[i] & mask;
 				const auto toNs = [this](uint64_t delta) {
 					return static_cast<uint64_t>(
@@ -2664,6 +2667,23 @@ namespace Fish {
 				if (ticks[7] >= ticks[0]) {
 					timings.gpuTotalNs = toNs(ticks[7] - ticks[0]);
 					timings.gpuShadowNs = ticks[1] >= ticks[0] ? toNs(ticks[1] - ticks[0]) : 0;
+					// 阴影段细分:只采用本轮实际写过的时间戳槽(见 m_ShadowTimestampMask)。
+					if ((shadowMask & 0x01u) && ticks[8] >= ticks[0])
+						timings.gpuShadowComputeNs = toNs(ticks[8] - ticks[0]);
+					for (uint32_t c = 0; c < k_ShadowCascadeCount; ++c) {
+						if ((shadowMask & (1u << (1 + c))) == 0)
+							continue;
+						const uint64_t prev = ticks[c == 0 ? 8 : 9 + c - 1];
+						if (ticks[9 + c] >= prev)
+							timings.gpuShadowCascadeNs[c] = toNs(ticks[9 + c] - prev);
+					}
+					for (uint32_t l = 0; l < k_MaxPointLights; ++l) {
+						if ((shadowMask & (1u << (4 + l))) == 0)
+							continue;
+						const uint64_t prev = ticks[l == 0 ? 11 : 12 + l - 1];
+						if (ticks[12 + l] >= prev)
+							timings.gpuShadowPointNs[l] = toNs(ticks[12 + l] - prev);
+					}
 					timings.gpuMainComputeNs = ticks[2] >= ticks[1] ? toNs(ticks[2] - ticks[1]) : 0;
 					timings.gpuMainPrepassNs = ticks[3] >= ticks[2] ? toNs(ticks[3] - ticks[2]) : 0;
 					timings.gpuHzbBuildNs = ticks[4] >= ticks[3] ? toNs(ticks[4] - ticks[3]) : 0;
@@ -2775,7 +2795,8 @@ namespace Fish {
 		commandBuffer.begin(vk::CommandBufferBeginInfo{});
 
 		if (frame.HasTimestamps()) {
-			commandBuffer.resetQueryPool(*frame.timestampQueryPool(), 0, 8);
+			m_ShadowTimestampMask[frameSlot] = 0;
+			commandBuffer.resetQueryPool(*frame.timestampQueryPool(), 0, k_TimestampQueryCount);
 			commandBuffer.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe,
 				*frame.timestampQueryPool(), 0);
 		}
@@ -2924,6 +2945,12 @@ namespace Fish {
 				shadowFrame.lastRecordedFrame = m_FrameNumber;
 				shadowFrame.lastRecordedViewCount = viewCount;
 			}
+			// 阴影剔除 compute 结束(时间戳 8):下一段是 27 个阴影 pass。
+			if (frame.HasTimestamps()) {
+				commandBuffer.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe,
+					*frame.timestampQueryPool(), 8);
+				m_ShadowTimestampMask[frameSlot] |= 1u << 0;
+			}
 		}
 
 		// ---- 阴影 pass:3 个级联 + 每盏点光 6 个面,task+mesh 走 cluster(与主 pass 同 LOD) ----
@@ -3032,6 +3059,13 @@ namespace Fish {
 						vk::PipelineStageFlagBits::eEarlyFragmentTests | vk::PipelineStageFlagBits::eLateFragmentTests,
 						vk::PipelineStageFlagBits::eFragmentShader,
 						vk::ImageAspectFlagBits::eDepth);
+
+					// 级联结束(时间戳 9..11)。
+					if (frame.HasTimestamps()) {
+						commandBuffer.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe,
+							*frame.timestampQueryPool(), 9 + cascade);
+						m_ShadowTimestampMask[frameSlot] |= static_cast<uint8_t>(1u << (1 + cascade));
+					}
 				}
 
 				// ---- 点光 cube 阴影:每盏 6 个面 ----
@@ -3103,6 +3137,13 @@ namespace Fish {
 						vk::PipelineStageFlagBits::eEarlyFragmentTests | vk::PipelineStageFlagBits::eLateFragmentTests,
 						vk::PipelineStageFlagBits::eFragmentShader,
 						vk::ImageAspectFlagBits::eDepth, k_PointShadowFaceCount);
+
+					// 这盏点光的 6 个面结束(时间戳 12..15)。
+					if (frame.HasTimestamps()) {
+						commandBuffer.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe,
+							*frame.timestampQueryPool(), 12 + lightIndex);
+						m_ShadowTimestampMask[frameSlot] |= static_cast<uint8_t>(1u << (4 + lightIndex));
+					}
 				}
 			}
 		}

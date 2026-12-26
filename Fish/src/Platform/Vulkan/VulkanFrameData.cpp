@@ -41,7 +41,7 @@ namespace Fish {
 				m_timestampValidBits = validBits;
 				vk::QueryPoolCreateInfo queryInfo{
 					.queryType  = vk::QueryType::eTimestamp,
-					.queryCount = 8 };
+					.queryCount = k_TimestampQueryCount };
 				m_timestampQueryPool = vk::raii::QueryPool(context->device, queryInfo);
 			}
 		}

@@ -92,8 +92,12 @@ namespace Fish::Diagnostics {
 		uint64_t submitNs = 0;
 		uint64_t presentNs = 0;
 		uint64_t gpuTotalNs = 0;
-		// 分 pass 的 GPU 时间:同一帧内 5 个 GPU 时间戳的差值,单位 ns。
+		// 分 pass 的 GPU 时间:同一帧内 16 个 GPU 时间戳的差值,单位 ns。
 		uint64_t gpuShadowNs = 0;      // 帧首 -> 阴影段结束(剔除 compute + 27 个阴影 pass)
+		// 阴影段细分:没走阴影路径(首帧/无实例)或点光不足 4 盏时未写的项记 0。
+		uint64_t gpuShadowComputeNs = 0;    // 帧首 -> 阴影剔除 compute 结束
+		uint64_t gpuShadowCascadeNs[3] = {}; // 级联 0/1/2 各自耗时(含 transition)
+		uint64_t gpuShadowPointNs[4] = {};   // 点光 0..3 各自 6 面的耗时(含 transition)
 		uint64_t gpuMainComputeNs = 0; // 阴影段结束 -> 阶段1(视锥+上一帧HZB)或 OFF 路径主剔除结束
 		uint64_t gpuMainPrepassNs = 0; // 阶段1 结束 -> 深度预 pass 结束(HZB ON)
 		uint64_t gpuHzbBuildNs = 0;    // 深度预 pass 结束 -> HZB build 结束

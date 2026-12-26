@@ -16,6 +16,10 @@ namespace Fish {
 	class CommandPool;
 	class DescriptorAllocator;
 
+	// 每帧槽的时间戳查询槽位数。0..7 是主段(帧首/阴影段结束/主 pass 各段/帧尾),
+	// 8..15 是阴影段内部细分(布局见 VulkanRendererAPI.cpp 的时间戳读回处)。
+	inline constexpr uint32_t k_TimestampQueryCount = 16;
+
 	struct ObjectUbo
 	{
 		glm::mat4 model;
@@ -126,8 +130,8 @@ namespace Fish {
 		// 每帧拟合完级联之后调。两个 buffer 是 host-visible + coherent。
 		void UpdateShadowUbos(const MainCameraUbo& mainCamera, const LightCascadeUbo& lightCascade);
 
-		// GPU timestamp:每槽两个查询(帧首 / 帧尾)。设备或队列族不支持时池是空句柄,
-		// 调用方看 HasTimestamps() 决定要不要录 writeTimestamp。
+		// GPU timestamp:每槽 k_TimestampQueryCount 个查询(布局见 VulkanFrameData.h 顶部)。
+		// 设备或队列族不支持时池是空句柄,调用方看 HasTimestamps() 决定要不要录 writeTimestamp。
 		bool HasTimestamps() const { return *m_timestampQueryPool != nullptr; }
 		vk::raii::QueryPool& timestampQueryPool() { return m_timestampQueryPool; }
 		uint32_t TimestampValidBits() const { return m_timestampValidBits; }

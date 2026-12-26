@@ -349,6 +349,9 @@ namespace Fish {
 		// 诊断用:帧起点、GPU 时间戳换算、最后一帧的场景规模。
 		uint64_t m_LastFrameStartNs = 0;
 		float    m_TimestampPeriodNs = 0.0f;
+		// 阴影段细分时间戳(查询 8..15)本轮实际写了哪些槽:bit0=剔除 compute,
+		// bit1..3=级联 0..2,bit4..7=点光 0..3。首帧/无实例时阴影块不走,没写的槽不能读。
+		std::array<uint8_t, k_MaxFramesInFlight> m_ShadowTimestampMask{};
 		uint64_t m_LastInputItems = 0;
 		uint64_t m_LastCameraCount = 0;
 		Diagnostics::SceneSummary m_LastScene;

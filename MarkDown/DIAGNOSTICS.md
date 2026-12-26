@@ -35,7 +35,7 @@
 
 `frames.csv` 的时间单位都是 ns;0 表示这项没测(不是测出来是 0)。GPU-driven 之后多了 `cull_visible`/`cull_culled`（GPU 异步回读,滞后 2 帧;`main_instances` 是 GPU 实际可见数,`input_items` 是提交上限）。
 阴影 GPU-driven 之后多了 `shadow_views`（本帧阴影 view 数 = 3 级联 + 点光数×6）、`shadow_cull_visible`/`shadow_cull_culled`（每 view 可见数之和 / 剔除的实例-view 对，异步回读滞后 2 帧）；`drawn_shadow` 口径改为阴影间接命令数（`shadow_views × 53`）。
-`gpu_shadow_ns` / `gpu_main_compute_ns` / `gpu_main_pass_ns` / `gpu_post_ns` 是帧内 5 个 GPU 时间戳（帧首、阴影段结束、主 pass 剔除 compute 结束、主 pass 结束、帧尾）的差值，用来补 `gpu_total_ns` 没有分 pass 的空白（只在 `gpu_valid=1` 时有意义）。
+`gpu_shadow_ns` / `gpu_main_compute_ns` / `gpu_main_pass_ns` / `gpu_post_ns` 是帧内 GPU 时间戳的差值，用来补 `gpu_total_ns` 没有分 pass 的空白（只在 `gpu_valid=1` 时有意义）。阴影段内部还有 8 列细分：`gpu_shadow_compute_ns`（帧首到阴影剔除 compute 结束）+ `gpu_shadow_cascade0/1/2_ns`（3 个级联各自耗时）+ `gpu_shadow_point0/1/2/3_ns`（4 盏点光各自 6 面的耗时），都含各自的 transition；没走阴影路径或点光不足 4 盏时对应列记 0。它们之和约等于 `gpu_shadow_ns`。
 
 ## 怎么用
 
