@@ -371,6 +371,8 @@ namespace Fish {
 			m_DescriptorAllocator, "HzbBuild", "Fish/src/Platform/Vulkan/shaders/hzb_build.spv");
 		m_PointShadowCacheShader = std::make_shared<VulkanShader>(m_DeviceContext.get(),
 			m_DescriptorAllocator, "PointShadowCache", "Fish/src/Platform/Vulkan/shaders/point_shadow_cache.spv");
+		m_ShadowHzbBuildShader = std::make_shared<VulkanShader>(m_DeviceContext.get(),
+			m_DescriptorAllocator, "ShadowHzbBuild", "Fish/src/Platform/Vulkan/shaders/shadow_hzb_build.spv");
 		m_HzbPhase1Shader = std::make_shared<VulkanShader>(m_DeviceContext.get(),
 			m_DescriptorAllocator, "HzbPhase1", "Fish/src/Platform/Vulkan/shaders/hzb_phase1.spv");
 		m_HzbPhase2Shader = std::make_shared<VulkanShader>(m_DeviceContext.get(),
@@ -441,6 +443,11 @@ namespace Fish {
 		m_PointShadowCacheEnabled = true;
 		if (const char* cacheEnv = std::getenv("FS_POINT_SHADOW_CACHE")) {
 			m_PointShadowCacheEnabled = (std::strcmp(cacheEnv, "0") != 0);
+		}
+		// 阴影 HZB 遮挡剔除开关:默认 ON;FS_SHADOW_HZB=0 退回只做视锥(对照用)。
+		m_ShadowHzbEnabled = true;
+		if (const char* shzbEnv = std::getenv("FS_SHADOW_HZB")) {
+			m_ShadowHzbEnabled = (std::strcmp(shzbEnv, "0") != 0);
 		}
 		if (m_HzbEnabled)
 			CreateHZBImage();
@@ -535,6 +542,31 @@ namespace Fish {
 				.extent     = ImageExtent{ size, size },
 				.format     = ShadowFormat::D32_SFLOAT,
 				.layerCount = 1 }, m_DeviceContext.get());
+
+			// 级联 HZB:底图取阴影图半分辨率(2x2 归约),mip 链到 1x1,R32_SFLOAT max 链。
+			const uint32_t base = size / 2;
+			m_ShadowHzbBaseW[i] = base;
+			m_ShadowHzbBaseH[i] = base;
+			uint32_t mips = 1;
+			while ((1u << (mips - 1)) < base)
+				++mips;
+			m_ShadowHzbMipCount[i] = mips;
+			const vk::Format hzbFormat = vk::Format::eR32Sfloat;
+			const vk::FormatProperties hzbProps = m_DeviceContext->physicalDevice.getFormatProperties(hzbFormat);
+			FS_CORE_ASSERT((hzbProps.optimalTilingFeatures & vk::FormatFeatureFlagBits::eStorageImage) != vk::FormatFeatureFlags{},
+				"R32_SFLOAT 不支持 storage image,无法建阴影 HZB");
+			m_ShadowHzbImages[i] = Image(PostMapDesc{
+				.extent = ImageExtent{ base, base },
+				.format = TextureFormat::R32_SFLOAT,
+				.usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage,
+				.mipLevels = mips }, m_DeviceContext.get());
+			m_ShadowHzbStorageViews[i].clear();
+			m_ShadowHzbStorageViews[i].reserve(mips);
+			for (uint32_t k = 0; k < mips; ++k) {
+				m_ShadowHzbStorageViews[i].emplace_back(Image::createView(
+					*m_ShadowHzbImages[i].getHandle(), hzbFormat, m_DeviceContext->device,
+					1, 1, vk::ImageViewType::e2D, 0, k));
+			}
 		}
 
 		// 比较采样器:硬件做 ref <= stored。三档级联用 ClampToBorder,
@@ -1459,6 +1491,53 @@ namespace Fish {
 				vk::DescriptorBufferInfo{ .buffer = *shadow.frameUbo.getHandle(),
 					.offset = 0, .range = frameUboBytes });
 		}
+
+		// 阴影级联 HZB build 描述符集(set 7):每档每 mip 一份。
+		for (uint32_t c = 0; c < k_ShadowCascadeCount; ++c) {
+			for (vk::raii::DescriptorSet& oldSet : m_ShadowHzbBuildSets[c])
+				m_DescriptorAllocator.releaseSet(k_ShadowHzbSet, oldSet);
+			m_ShadowHzbBuildSets[c].clear();
+			const uint32_t mips = m_ShadowHzbMipCount[c];
+			m_ShadowHzbBuildSets[c].reserve(mips);
+			const vk::DescriptorImageInfo depthInfo{
+				.imageView = *m_ShadowImages[c].getView(),
+				.imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal };
+			for (uint32_t level = 0; level < mips; ++level) {
+				vk::raii::DescriptorSet set = m_DescriptorAllocator.allocateSet(k_ShadowHzbSet);
+				m_DescriptorAllocator.writeSampledImages(set, k_ShadowHzbDepthBinding, 0, { depthInfo });
+				const vk::DescriptorImageInfo srcInfo{
+					.imageView = *m_ShadowHzbStorageViews[c][level == 0 ? 0 : level - 1],
+					.imageLayout = vk::ImageLayout::eGeneral };
+				const vk::DescriptorImageInfo dstInfo{
+					.imageView = *m_ShadowHzbStorageViews[c][level],
+					.imageLayout = vk::ImageLayout::eGeneral };
+				m_DescriptorAllocator.writeStorageImages(set, k_ShadowHzbSrcBinding, 0, { srcInfo });
+				m_DescriptorAllocator.writeStorageImages(set, k_ShadowHzbDstBinding, 0, { dstInfo });
+				m_ShadowHzbBuildSets[c].push_back(std::move(set));
+			}
+		}
+
+		// set 3 新 binding 8(上一帧级联阴影 HZB):所有 set 3 都要写合法值,主 pass 不使用但同一 layout。
+		{
+			std::vector<vk::DescriptorImageInfo> hzbInfos;
+			hzbInfos.reserve(k_ShadowCascadeCount);
+			for (uint32_t c = 0; c < k_ShadowCascadeCount; ++c) {
+				hzbInfos.push_back(vk::DescriptorImageInfo{
+					.imageView = *m_ShadowHzbImages[c].getView(),
+					.imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal });
+			}
+			for (uint32_t slot = 0; slot < k_MaxFramesInFlight; ++slot) {
+				m_DescriptorAllocator.writeSampledImages(m_GpuDrivenFrames[slot].descriptorSet,
+					k_ShadowHzbBinding, 0, hzbInfos);
+				m_DescriptorAllocator.writeSampledImages(m_GpuDrivenFrames[slot].finalDescriptorSet,
+					k_ShadowHzbBinding, 0, hzbInfos);
+				m_DescriptorAllocator.writeSampledImages(m_ShadowDrivenFrames[slot].descriptorSet,
+					k_ShadowHzbBinding, 0, hzbInfos);
+			}
+		}
+		m_ShadowHzbInitialized = false;
+		m_PrevShadowCascadeValid = false;
+		m_ShadowHzbBuiltLastFrame = {};
 
 		FS_CORE_INFO("GPU-driven 静态数据已上传: {} 实例, {} mesh;"
 			" per-frame: meshCounts {}B, visibleIds {}B, commands {}B, frameUbo {}B (x{});"
@@ -2922,6 +3001,32 @@ namespace Fish {
 				lightCascadeUbo.pointFaceVP[i * k_PointShadowFaceCount + face] =
 					pointShadow.faceVPs[i][face];
 		}
+		// 阴影 HZB 遮挡测试(上一帧级联 VP + 各档 HZB 尺寸);只有相机没动、VP 一致、
+		// 且上一帧确实用同一 VP 建过 HZB 时才启用,否则退回只做视锥(保守)。
+		std::array<bool, k_ShadowCascadeCount> shadowHzbBuild{};
+		for (uint32_t i = 0; i < k_ShadowCascadeCount; ++i) {
+			const glm::mat4& curVP = shadowCascades[i].GetViewProjection();
+			lightCascadeUbo.prevCascadeVP[i] = m_PrevShadowCascadeVP[i];
+			bool vpSame = true;
+			if (!m_PrevShadowCascadeValid) {
+				vpSame = false;
+			} else {
+				for (int r = 0; r < 4 && vpSame; ++r)
+					for (int c = 0; c < 4; ++c) {
+						if (std::abs(curVP[c][r] - m_PrevShadowCascadeVP[i][c][r]) > 1e-5f) {
+							vpSame = false;
+							break;
+						}
+					}
+			}
+			const bool stationary = m_ShadowHzbEnabled && vpSame && m_StaticGpuDataUploaded && !items.empty();
+			// 相机没动才更新 HZB(移动帧建了下一帧也用不上);停下的第一帧建好,下一帧开始用。
+			shadowHzbBuild[i] = stationary;
+			const bool hzbValid = stationary && m_ShadowHzbBuiltLastFrame[i];
+			lightCascadeUbo.shadowHzbInfo[i] = glm::vec4(
+				static_cast<float>(m_ShadowHzbBaseW[i]), static_cast<float>(m_ShadowHzbBaseH[i]),
+				static_cast<float>(m_ShadowHzbMipCount[i]), hzbValid ? 1.0f : 0.0f);
+		}
 		frame.UpdateShadowUbos(mainCameraUbo, lightCascadeUbo);
 
 		// set 2 两个 binding 都是 dynamic,按 binding 顺序给两个 offset。
@@ -3076,7 +3181,10 @@ namespace Fish {
 				const PointCachePush cachePush{ pointShadowRedrawMask, instanceCount,
 					m_PointShadowCacheStride, 0 };
 				commandBuffer.pushConstants<PointCachePush>(m_PipelineCache->layout(),
-					vk::ShaderStageFlagBits::eCompute, 0, cachePush);
+					vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment |
+						vk::ShaderStageFlagBits::eCompute |
+						vk::ShaderStageFlagBits::eTaskEXT | vk::ShaderStageFlagBits::eMeshEXT,
+					0, cachePush);
 				counters.pushConstantCalls++;
 				commandBuffer.dispatch((instanceCount + 63) / 64, 1, 1);
 				bufferBarrier(commandBuffer, *m_PointShadowCacheStats[frameSlot].getHandle(),
@@ -3137,6 +3245,19 @@ namespace Fish {
 					m_PipelineCache->layout(), k_AuxSet, *m_AuxSets[frameSlot], nullptr);
 				counters.descriptorSetBinds += 3;
 				const uint32_t instanceCount = static_cast<uint32_t>(items.size());
+
+				// 3 张阴影 HZB 首次使用前转到 ShaderReadOnly:set 3 binding 8 总被绑定。
+				if (!m_ShadowHzbInitialized) {
+					for (uint32_t c = 0; c < k_ShadowCascadeCount; ++c) {
+						imageBarrier(commandBuffer, *m_ShadowHzbImages[c].getHandle(),
+							vk::ImageLayout::eUndefined, vk::ImageLayout::eShaderReadOnlyOptimal,
+							vk::PipelineStageFlagBits::eTopOfPipe, vk::AccessFlags(vk::AccessFlagBits::eNone),
+							vk::PipelineStageFlagBits::eTaskShaderEXT | vk::PipelineStageFlagBits::eMeshShaderEXT,
+							vk::AccessFlags(vk::AccessFlagBits::eShaderRead),
+							vk::ImageAspectFlagBits::eColor, 0, m_ShadowHzbMipCount[c]);
+					}
+					m_ShadowHzbInitialized = true;
+				}
 
 				for (uint32_t cascade = 0; cascade < k_ShadowCascadeCount; ++cascade) {
 					Image& shadowImage = m_ShadowImages[cascade];
@@ -3283,6 +3404,66 @@ namespace Fish {
 						commandBuffer.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe,
 							*frame.timestampQueryPool(), 12 + lightIndex);
 						m_ShadowTimestampMask[frameSlot] |= static_cast<uint8_t>(1u << (4 + lightIndex));
+					}
+				}
+
+				// ---- 本帧级联阴影深度 → HZB(max 链),给下一帧 task 遮挡测试用 ----
+				if (m_ShadowHzbEnabled) {
+					auto hzbBuildShader = std::dynamic_pointer_cast<VulkanShader>(m_ShadowHzbBuildShader);
+					FS_CORE_ASSERT(hzbBuildShader && hzbBuildShader->isCompute(), "ShadowHzbBuild shader 不是 compute 模块");
+					if (hzbBuildShader && hzbBuildShader->isCompute()) {
+						vk::raii::Pipeline& hzbBuildPipeline = m_PipelineCache->GetOrCreateCompute(
+							hzbBuildShader->module(), hzbBuildShader->computeEntry());
+						commandBuffer.bindPipeline(vk::PipelineBindPoint::eCompute, *hzbBuildPipeline);
+						counters.pipelineBinds++;
+						for (uint32_t c = 0; c < k_ShadowCascadeCount; ++c) {
+							if (!shadowHzbBuild[c])
+								continue;
+							Image& hzbImage = m_ShadowHzbImages[c];
+							const uint32_t baseW = m_ShadowHzbBaseW[c];
+							const uint32_t baseH = m_ShadowHzbBaseH[c];
+							const uint32_t mips = m_ShadowHzbMipCount[c];
+							imageBarrier(commandBuffer, *hzbImage.getHandle(),
+								vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageLayout::eGeneral,
+								vk::PipelineStageFlagBits::eTaskShaderEXT | vk::PipelineStageFlagBits::eMeshShaderEXT,
+								vk::AccessFlags(vk::AccessFlagBits::eShaderRead),
+								vk::PipelineStageFlagBits::eComputeShader,
+								vk::AccessFlags(vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite),
+								vk::ImageAspectFlagBits::eColor, 0, mips);
+							for (uint32_t level = 0; level < mips; ++level) {
+								commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eCompute,
+									m_PipelineCache->layout(), k_ShadowHzbSet, *m_ShadowHzbBuildSets[c][level], nullptr);
+								counters.descriptorSetBinds++;
+								const uint32_t dstW = std::max(1u, baseW >> level);
+								const uint32_t dstH = std::max(1u, baseH >> level);
+								const uint32_t srcW = (level == 0) ? k_ShadowCascadeResolutions[c] : std::max(1u, baseW >> (level - 1));
+								const uint32_t srcH = (level == 0) ? k_ShadowCascadeResolutions[c] : std::max(1u, baseH >> (level - 1));
+								const HzbBuildPush push{ level, srcW, srcH, dstW, dstH };
+								commandBuffer.pushConstants<HzbBuildPush>(m_PipelineCache->layout(),
+									vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment |
+										vk::ShaderStageFlagBits::eCompute |
+										vk::ShaderStageFlagBits::eTaskEXT | vk::ShaderStageFlagBits::eMeshEXT,
+									0, push);
+								counters.pushConstantCalls++;
+								commandBuffer.dispatch((dstW + 7) / 8, (dstH + 7) / 8, 1);
+								if (level + 1 < mips) {
+									imageBarrier(commandBuffer, *hzbImage.getHandle(),
+										vk::ImageLayout::eGeneral, vk::ImageLayout::eGeneral,
+										vk::PipelineStageFlagBits::eComputeShader,
+										vk::AccessFlags(vk::AccessFlagBits::eShaderWrite),
+										vk::PipelineStageFlagBits::eComputeShader,
+										vk::AccessFlags(vk::AccessFlagBits::eShaderRead),
+										vk::ImageAspectFlagBits::eColor, level, 1);
+								}
+							}
+							imageBarrier(commandBuffer, *hzbImage.getHandle(),
+								vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal,
+								vk::PipelineStageFlagBits::eComputeShader,
+								vk::AccessFlags(vk::AccessFlagBits::eShaderWrite),
+								vk::PipelineStageFlagBits::eTaskShaderEXT | vk::PipelineStageFlagBits::eMeshShaderEXT,
+								vk::AccessFlags(vk::AccessFlagBits::eShaderRead),
+								vk::ImageAspectFlagBits::eColor, 0, mips);
+						}
 					}
 				}
 			}
@@ -4241,6 +4422,11 @@ namespace Fish {
 		} else {
 			m_PrevHzbValid = false;
 		}
+		// 记录本帧阴影级联 VP,供下一帧的阴影 HZB 遮挡测试判断相机是否没动。
+		for (uint32_t i = 0; i < k_ShadowCascadeCount; ++i)
+			m_PrevShadowCascadeVP[i] = shadowCascades[i].GetViewProjection();
+		m_PrevShadowCascadeValid = m_StaticGpuDataUploaded && !items.empty();
+		m_ShadowHzbBuiltLastFrame = shadowHzbBuild;
 
 		vk::Result presentResult = vk::Result::eSuccess;
 		{

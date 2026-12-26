@@ -84,6 +84,9 @@ namespace Fish {
 		uint32_t pointLightPadding[3] = { 0, 0, 0 };
 		PointLightUbo pointLights[k_MaxPointLights];
 		glm::mat4 pointFaceVP[k_MaxPointLights * 6];
+		// 阴影 HZB 遮挡测试用:上一帧级联 VP + 每档 HZB 尺寸/有效性(x=baseW,y=baseH,z=mipCount,w=valid)。
+		glm::mat4 prevCascadeVP[3];
+		glm::vec4 shadowHzbInfo[3];
 	};
 	static_assert(offsetof(LightCascadeUbo, pointLightCount) == 288,
 		"pointLightCount 不在 offset 288");
@@ -91,7 +94,11 @@ namespace Fish {
 		"pointLights 不在 offset 304");
 	static_assert(offsetof(LightCascadeUbo, pointFaceVP) == 432,
 		"pointFaceVP 不在 offset 432");
-	static_assert(sizeof(LightCascadeUbo) == 1968, "LightCascadeUbo 不是 1968 字节");
+	static_assert(offsetof(LightCascadeUbo, prevCascadeVP) == 1968,
+		"prevCascadeVP 不在 offset 1968");
+	static_assert(offsetof(LightCascadeUbo, shadowHzbInfo) == 2160,
+		"shadowHzbInfo 不在 offset 2160");
+	static_assert(sizeof(LightCascadeUbo) == 2208, "LightCascadeUbo 不是 2208 字节");
 
 	// 阴影 pass 只剩一个级联编号。
 	struct PushConstants

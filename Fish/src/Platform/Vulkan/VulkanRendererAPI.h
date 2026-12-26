@@ -321,6 +321,19 @@ namespace Fish {
 		// 6 个面 view 单独存在这里给渲染用。
 		std::array<Image, k_MaxPointLights> m_PointShadowImages;
 		std::array<std::vector<vk::raii::ImageView>, k_MaxPointLights> m_PointShadowFaceViews;
+		// 阴影级联 HZB:每档一张 max 链(底图取阴影图半分辨率),上一帧的给本帧 task 做遮挡测试。
+		std::array<Image, k_ShadowCascadeCount> m_ShadowHzbImages;
+		std::array<std::vector<vk::raii::ImageView>, k_ShadowCascadeCount> m_ShadowHzbStorageViews;
+		std::array<uint32_t, k_ShadowCascadeCount> m_ShadowHzbBaseW{};
+		std::array<uint32_t, k_ShadowCascadeCount> m_ShadowHzbBaseH{};
+		std::array<uint32_t, k_ShadowCascadeCount> m_ShadowHzbMipCount{};
+		std::array<std::vector<vk::raii::DescriptorSet>, k_ShadowCascadeCount> m_ShadowHzbBuildSets;
+		Ref<Shader>              m_ShadowHzbBuildShader;
+		bool     m_ShadowHzbEnabled = true;
+		bool     m_ShadowHzbInitialized = false;
+		bool     m_PrevShadowCascadeValid = false;
+		std::array<bool, k_ShadowCascadeCount> m_ShadowHzbBuiltLastFrame{};
+		std::array<glm::mat4, k_ShadowCascadeCount> m_PrevShadowCascadeVP{};
 		vk::raii::Sampler        m_PointShadowSampler = nullptr;
 		Ref<Shader>              m_ShadowShader;
 		Ref<Shader>              m_ShadowTaskShader;   // 阴影 pass task(按实例取名单/LOD)
