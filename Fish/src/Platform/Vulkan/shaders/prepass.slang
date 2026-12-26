@@ -394,16 +394,19 @@ void taskMain(in uint3 gid : SV_GroupID, in uint tid : SV_GroupThreadID) {
         sPayload.firstCluster = 0;
         if (id < frameUbo.instanceCount) {
             const uint meshId = instanceMesh[id];
+            const MeshClusterInfo mc = meshClusterInfo[meshId];
+            // 选级对全部实例每帧都算并写回:阴影 pass 的 caster 里很多不在主相机名单 A
+            // 里,只给可见实例写会让它们一直停在初始 0(LOD0)。主 pass 仍只读名单 A
+            // 实例的 lodState,可见实例的选级结果不变。
+            const uint prevLod = lodState[id];
+            const uint lod = SelectLod(meshId, id, prevLod);
+            lodState[id] = lod;
             const bool visible = InFrustum(id, 0) && !OccludedByPrevHzb(id);
             if (visible) {
                 // 名单 A 语义不变:仍是实例级可见性(视锥 + 上一帧 HZB 实例测试)。
                 uint slot;
                 InterlockedAdd(meshCountsA[meshId], 1u, slot);
                 visibleIdsA[meshCullInfo[meshId].base + slot] = id;
-                const MeshClusterInfo mc = meshClusterInfo[meshId];
-                const uint prevLod = lodState[id];
-                const uint lod = SelectLod(meshId, id, prevLod);
-                lodState[id] = lod;
                 const LodInfo li = lodInfo[mc.firstLod + lod];
                 sFirstCluster = li.firstCluster;
                 sClusterCount = li.clusterCount;
