@@ -68,10 +68,12 @@ namespace Fish {
 	inline constexpr uint32_t k_ClusterVertexBinding    = 3;   // StructuredBuffer<float4> 顶点词(每顶点 2 个 float4)
 	inline constexpr uint32_t k_ClusterIndexBinding     = 4;   // StructuredBuffer<uint> u16 局部索引两两打包
 	inline constexpr uint32_t k_MeshClusterInfoBinding  = 5;   // StructuredBuffer<MeshClusterInfo>
-	// 阴影 mesh pass 用的辅助集:每帧槽 LOD 状态 + 静态 slotMesh。
+	// 阴影 mesh pass 用的辅助集:每帧槽 LOD 状态 + 静态 slotMesh + 点光缓存统计。
 	inline constexpr uint32_t k_AuxSet                  = 6;
 	inline constexpr uint32_t k_AuxLodStateBinding      = 0;   // StructuredBuffer/RWStructuredBuffer<uint>
 	inline constexpr uint32_t k_AuxSlotMeshBinding      = 1;   // StructuredBuffer<uint> slot -> meshId
+	inline constexpr uint32_t k_AuxCacheLodBinding      = 2;   // RWStructuredBuffer<uint> 点光缓存 c_i[light*stride+id]
+	inline constexpr uint32_t k_AuxCacheStatsBinding    = 3;   // RWStructuredBuffer<uint> 4 盏灯 max|ΔLOD|
 
 	// 两张表的格数上界。实际各取 min(设备 limit, 这个数),见 sampledImageTableSize()
 	// / samplerTableSize()。shader 写的是运行时数组,不带长度 —— 这些数只出现在

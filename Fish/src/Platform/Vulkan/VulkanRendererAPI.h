@@ -168,6 +168,18 @@ namespace Fish {
 		Buffer   m_MeshClusterInfoBuffer; // 每 mesh: firstCluster/clusterCount/firstLod/lodCount
 		vk::raii::DescriptorSet m_ClusterSet = nullptr;
 		std::array<vk::raii::DescriptorSet, k_MaxFramesInFlight> m_AuxSets{ nullptr, nullptr };
+		// 点光静态缓存:cacheLod[light*stride+id] = 上次画该灯缓存时该实例的 LOD;
+		// stats/readback 每帧槽一份,GPU 算 max|ΔLOD| 异步回读;>=2 触发整盏灯重画。
+		Buffer   m_PointShadowCacheLodBuffer;
+		uint32_t m_PointShadowCacheStride = 0;
+		std::array<Buffer, k_MaxFramesInFlight> m_PointShadowCacheStats{};
+		std::array<Buffer, k_MaxFramesInFlight> m_PointShadowCacheStatsReadback{};
+		std::array<void*, k_MaxFramesInFlight> m_PointShadowCacheStatsMapped{ nullptr, nullptr };
+		bool     m_PointShadowCacheEnabled = true;
+		bool     m_PointShadowCacheReady = false;
+		uint32_t m_PointShadowRedrawPending = 0;
+		uint32_t m_LastPointShadowLightCount = 0xFFFFFFFFu;
+		std::array<glm::vec4, k_MaxPointLights> m_LastPointShadowLightPR{};
 		Buffer   m_LodStateBuffer;        // 每帧槽一份 per-instance LOD 状态(滞回用)
 		uint32_t m_LodStateStride = 0;    // 每槽字节数(对齐后)
 		float m_MaxLodError = 0.0f;   // 实例世界尺度下的最大 LOD 几何误差(上一帧 HZB 平移路径余量用)
@@ -316,6 +328,7 @@ namespace Fish {
 		Ref<Shader>              m_CullShader;
 		Ref<Shader>              m_FinalizeShader;
 		Ref<Shader>              m_HzbBuildShader;
+		Ref<Shader>              m_PointShadowCacheShader; // 点光静态缓存 LOD 统计/快照
 		Ref<Shader>              m_HzbPhase1Shader;
 		Ref<Shader>              m_HzbPhase2Shader;
 		Ref<Shader>              m_PrepassTaskShader;   // 深度预 pass:task(实例剔除,写名单 A)

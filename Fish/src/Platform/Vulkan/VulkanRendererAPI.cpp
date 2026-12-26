@@ -121,6 +121,16 @@ namespace Fish {
 		};
 		static_assert(sizeof(HzbBuildPush) == 20, "HzbBuildPush 不是 20 字节");
 
+		// point_shadow_cache.slang 的 push constant。
+		struct PointCachePush
+		{
+			uint32_t redrawMask;
+			uint32_t instanceCount;
+			uint32_t stride;
+			uint32_t pad;
+		};
+		static_assert(sizeof(PointCachePush) == 16, "PointCachePush 不是 16 字节");
+
 		// 和 hzb_phase1/phase2.slang 的 HzbParams 一致(std140:全 16B 对齐)。
 		struct HzbParams
 		{
@@ -359,6 +369,8 @@ namespace Fish {
 		// HZB 三件套:build / 阶段1(视锥+上一帧 HZB)/ 阶段2(本帧 HZB 收紧)。
 		m_HzbBuildShader = std::make_shared<VulkanShader>(m_DeviceContext.get(),
 			m_DescriptorAllocator, "HzbBuild", "Fish/src/Platform/Vulkan/shaders/hzb_build.spv");
+		m_PointShadowCacheShader = std::make_shared<VulkanShader>(m_DeviceContext.get(),
+			m_DescriptorAllocator, "PointShadowCache", "Fish/src/Platform/Vulkan/shaders/point_shadow_cache.spv");
 		m_HzbPhase1Shader = std::make_shared<VulkanShader>(m_DeviceContext.get(),
 			m_DescriptorAllocator, "HzbPhase1", "Fish/src/Platform/Vulkan/shaders/hzb_phase1.spv");
 		m_HzbPhase2Shader = std::make_shared<VulkanShader>(m_DeviceContext.get(),
@@ -425,6 +437,11 @@ namespace Fish {
 		}
 		if (!(m_LodThresholdPx > 0.0f))
 			m_LodThresholdPx = 1.0f;
+		// 点光静态缓存开关:默认 ON;FS_POINT_SHADOW_CACHE=0 退回每帧重画(对照用)。
+		m_PointShadowCacheEnabled = true;
+		if (const char* cacheEnv = std::getenv("FS_POINT_SHADOW_CACHE")) {
+			m_PointShadowCacheEnabled = (std::strcmp(cacheEnv, "0") != 0);
+		}
 		if (m_HzbEnabled)
 			CreateHZBImage();
 
@@ -1250,7 +1267,32 @@ namespace Fish {
 		m_LodStateBuffer = Buffer::createDeviceLocal(lodStateInit.data(), lodStateInit.size(),
 			vk::BufferUsageFlagBits::eStorageBuffer, m_DeviceContext.get(), m_TransientPool);
 
-		// set 6:阴影 mesh pass 辅助描述符(lodState 每槽 + 静态 slotMesh)。
+		// 点光静态缓存:LOD 缓存 c_i[light*stride+instance] + 每槽 stats(4 uint)及其 host 回读。
+		m_PointShadowCacheStride = static_cast<uint32_t>(items.size());
+		const vk::DeviceSize cacheLodBytes =
+			static_cast<vk::DeviceSize>(k_MaxPointLights) * m_PointShadowCacheStride * sizeof(uint32_t);
+		std::vector<uint8_t> cacheLodInit(static_cast<size_t>(cacheLodBytes), 0);
+		m_PointShadowCacheLodBuffer = Buffer::createDeviceLocal(cacheLodInit.data(), cacheLodInit.size(),
+			vk::BufferUsageFlagBits::eStorageBuffer, m_DeviceContext.get(), m_TransientPool);
+		m_PointShadowCacheReady = false;
+		m_PointShadowRedrawPending = 0;
+		m_LastPointShadowLightCount = 0xFFFFFFFFu;
+		const vk::DeviceSize cacheStatsBytes = sizeof(uint32_t) * k_MaxPointLights;
+		for (uint32_t slot = 0; slot < k_MaxFramesInFlight; ++slot) {
+			m_PointShadowCacheStats[slot] = Buffer(cacheStatsBytes,
+				vk::BufferUsageFlagBits::eStorageBuffer |
+				vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst,
+				vk::MemoryPropertyFlagBits::eDeviceLocal, m_DeviceContext.get());
+			m_PointShadowCacheStatsReadback[slot] = Buffer(cacheStatsBytes,
+				vk::BufferUsageFlagBits::eTransferDst,
+				vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+				m_DeviceContext.get());
+			m_PointShadowCacheStatsMapped[slot] =
+				m_PointShadowCacheStatsReadback[slot].map(0, cacheStatsBytes);
+			memset(m_PointShadowCacheStatsMapped[slot], 0, static_cast<size_t>(cacheStatsBytes));
+		}
+
+		// set 6:阴影 mesh pass 辅助描述符(lodState 每槽 + 静态 slotMesh + 点光缓存数据)。
 		for (uint32_t slot = 0; slot < k_MaxFramesInFlight; ++slot) {
 			m_AuxSets[slot] = m_DescriptorAllocator.allocateSet(k_AuxSet);
 			m_DescriptorAllocator.writeStorageBuffer(m_AuxSets[slot], k_AuxLodStateBinding,
@@ -1260,6 +1302,12 @@ namespace Fish {
 			m_DescriptorAllocator.writeStorageBuffer(m_AuxSets[slot], k_AuxSlotMeshBinding,
 				vk::DescriptorBufferInfo{ .buffer = *m_SlotMeshBuffer.getHandle(), .offset = 0,
 					.range = slotMeshBytes });
+			m_DescriptorAllocator.writeStorageBuffer(m_AuxSets[slot], k_AuxCacheLodBinding,
+				vk::DescriptorBufferInfo{ .buffer = *m_PointShadowCacheLodBuffer.getHandle(),
+					.offset = 0, .range = cacheLodBytes });
+			m_DescriptorAllocator.writeStorageBuffer(m_AuxSets[slot], k_AuxCacheStatsBinding,
+				vk::DescriptorBufferInfo{ .buffer = *m_PointShadowCacheStats[slot].getHandle(),
+					.offset = 0, .range = cacheStatsBytes });
 		}
 
 		// ---- 每帧槽资源 + set 3 ----
@@ -2579,6 +2627,44 @@ namespace Fish {
 			ConsumeShadowCullReadback(frameSlot);
 		}
 
+		// 点光静态缓存:读上一轮 GPU 算的每灯 max|ΔLOD|,决定本帧要不要整盏灯重画;
+		// 同一帧最多重画一盏,启动第一帧全部画一次。
+		uint32_t pointShadowRedrawMask = 0;
+		const bool pointShadowCacheOn = m_PointShadowCacheEnabled && m_StaticGpuDataUploaded &&
+			!items.empty() && pointLightCount > 0 && *m_PointShadowCacheLodBuffer.getHandle() != nullptr;
+		if (pointShadowCacheOn) {
+			bool lightsChanged = (m_LastPointShadowLightCount != pointLightCount);
+			if (!lightsChanged) {
+				for (uint32_t l = 0; l < pointLightCount; ++l) {
+					const glm::vec4 pr = glm::vec4(pointLights[l].position, pointLights[l].radius);
+					if (pr != m_LastPointShadowLightPR[l]) { lightsChanged = true; break; }
+				}
+			}
+			if (lightsChanged) {
+				m_PointShadowCacheReady = false;
+				m_PointShadowRedrawPending = 0;
+				m_LastPointShadowLightCount = pointLightCount;
+				for (uint32_t l = 0; l < pointLightCount; ++l)
+					m_LastPointShadowLightPR[l] = glm::vec4(pointLights[l].position, pointLights[l].radius);
+			}
+			if (!m_PointShadowCacheReady) {
+				pointShadowRedrawMask = (1u << pointLightCount) - 1u;
+				m_PointShadowRedrawPending = 0;
+				m_PointShadowCacheReady = true;
+			} else {
+				const auto* stats = static_cast<const uint32_t*>(m_PointShadowCacheStatsMapped[frameSlot]);
+				for (uint32_t l = 0; l < pointLightCount; ++l) {
+					if (stats[l] >= 2u)
+						m_PointShadowRedrawPending |= 1u << l;
+				}
+				if (m_PointShadowRedrawPending != 0) {
+					const uint32_t bit = m_PointShadowRedrawPending & (~m_PointShadowRedrawPending + 1u);
+					pointShadowRedrawMask = bit;
+					m_PointShadowRedrawPending &= ~bit;
+				}
+			}
+		}
+
 		// 等过 fence 之后这一槽的 frameUbo 才安全可写;写本帧的视锥平面和数量。
 		if (m_StaticGpuDataUploaded && !items.empty()) {
 			const uint32_t meshCount = static_cast<uint32_t>(m_Meshes.size());
@@ -2953,6 +3039,56 @@ namespace Fish {
 			}
 		}
 
+		// ---- 点光静态缓存 LOD 统计/快照:在阴影 pass 之前、和阴影读同一帧槽 lodState ----
+		if (pointShadowCacheOn) {
+			GpuShadowDrivenFrame& shadowFrame = m_ShadowDrivenFrames[frameSlot];
+			auto cacheShader = std::dynamic_pointer_cast<VulkanShader>(m_PointShadowCacheShader);
+			FS_CORE_ASSERT(cacheShader && cacheShader->isCompute(), "PointShadowCache shader 不是 compute 模块");
+			if (cacheShader && cacheShader->isCompute()) {
+				vk::raii::Pipeline& cachePipeline = m_PipelineCache->GetOrCreateCompute(
+					cacheShader->module(), cacheShader->computeEntry());
+				const uint32_t instanceCount = static_cast<uint32_t>(items.size());
+				const vk::DeviceSize cacheStatsBytes = sizeof(uint32_t) * k_MaxPointLights;
+				const vk::DeviceSize cacheLodBytes =
+					static_cast<vk::DeviceSize>(k_MaxPointLights) * m_PointShadowCacheStride * sizeof(uint32_t);
+				commandBuffer.fillBuffer(*m_PointShadowCacheStats[frameSlot].getHandle(), 0, cacheStatsBytes, 0);
+				bufferBarrier(commandBuffer, *m_PointShadowCacheStats[frameSlot].getHandle(),
+					vk::PipelineStageFlagBits::eTransfer, vk::AccessFlags(vk::AccessFlagBits::eTransferWrite),
+					vk::PipelineStageFlagBits::eComputeShader,
+					vk::AccessFlags(vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite),
+					0, cacheStatsBytes);
+				bufferBarrier(commandBuffer, *m_PointShadowCacheLodBuffer.getHandle(),
+					vk::PipelineStageFlagBits::eComputeShader, vk::AccessFlags(vk::AccessFlagBits::eShaderWrite),
+					vk::PipelineStageFlagBits::eComputeShader,
+					vk::AccessFlags(vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite),
+					0, cacheLodBytes);
+				commandBuffer.bindPipeline(vk::PipelineBindPoint::eCompute, *cachePipeline);
+				counters.pipelineBinds++;
+				const uint32_t uboOffsets[2] = { 0, 0 };
+				commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eCompute,
+					m_PipelineCache->layout(), k_ShadowUboSet, *frame.shadowUboSet(), uboOffsets);
+				const uint32_t set3Offsets[1] = { 0 };
+				commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eCompute,
+					m_PipelineCache->layout(), k_GpuDrivenSet, *shadowFrame.descriptorSet, set3Offsets);
+				commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eCompute,
+					m_PipelineCache->layout(), k_AuxSet, *m_AuxSets[frameSlot], nullptr);
+				counters.descriptorSetBinds += 3;
+				const PointCachePush cachePush{ pointShadowRedrawMask, instanceCount,
+					m_PointShadowCacheStride, 0 };
+				commandBuffer.pushConstants<PointCachePush>(m_PipelineCache->layout(),
+					vk::ShaderStageFlagBits::eCompute, 0, cachePush);
+				counters.pushConstantCalls++;
+				commandBuffer.dispatch((instanceCount + 63) / 64, 1, 1);
+				bufferBarrier(commandBuffer, *m_PointShadowCacheStats[frameSlot].getHandle(),
+					vk::PipelineStageFlagBits::eComputeShader, vk::AccessFlags(vk::AccessFlagBits::eShaderWrite),
+					vk::PipelineStageFlagBits::eTransfer, vk::AccessFlags(vk::AccessFlagBits::eTransferRead),
+					0, cacheStatsBytes);
+				commandBuffer.copyBuffer(*m_PointShadowCacheStats[frameSlot].getHandle(),
+					*m_PointShadowCacheStatsReadback[frameSlot].getHandle(),
+					vk::BufferCopy{ .srcOffset = 0, .dstOffset = 0, .size = cacheStatsBytes });
+			}
+		}
+
 		// ---- 阴影 pass:3 个级联 + 每盏点光 6 个面,task+mesh 走 cluster(与主 pass 同 LOD) ----
 		{
 			auto shadowTask = std::dynamic_pointer_cast<VulkanShader>(m_ShadowTaskShader);
@@ -3068,8 +3204,11 @@ namespace Fish {
 					}
 				}
 
-				// ---- 点光 cube 阴影:每盏 6 个面 ----
+				// ---- 点光 cube 阴影:每盏 6 个面;静态缓存命中时整盏跳过 ----
 				for (uint32_t lightIndex = 0; lightIndex < pointLightCount; ++lightIndex) {
+					const bool renderThisLight = !pointShadowCacheOn ||
+						(pointShadowRedrawMask & (1u << lightIndex)) != 0;
+					if (renderThisLight) {
 					Image& cubeImage = m_PointShadowImages[lightIndex];
 
 					// 整张 cube 图一次转换 6 层。
@@ -3137,8 +3276,9 @@ namespace Fish {
 						vk::PipelineStageFlagBits::eEarlyFragmentTests | vk::PipelineStageFlagBits::eLateFragmentTests,
 						vk::PipelineStageFlagBits::eFragmentShader,
 						vk::ImageAspectFlagBits::eDepth, k_PointShadowFaceCount);
+					}
 
-					// 这盏点光的 6 个面结束(时间戳 12..15)。
+					// 这盏点光的 6 个面结束(时间戳 12..15);缓存命中时几乎零耗时。
 					if (frame.HasTimestamps()) {
 						commandBuffer.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe,
 							*frame.timestampQueryPool(), 12 + lightIndex);

@@ -20,4 +20,5 @@ D:\Vulkan_SDK\Bin\slangc.exe main_task.slang -target spirv -profile spirv_1_4 -e
 D:\Vulkan_SDK\Bin\slangc.exe main_mesh.slang -target spirv -profile spirv_1_4 -emit-spirv-via-glsl -stage mesh -entry meshMain -o main_mesh.spv
 D:\Vulkan_SDK\Bin\slangc.exe shadow_task.slang -target spirv -profile spirv_1_4 -emit-spirv-via-glsl -stage amplification -entry taskMain -o shadow_task.spv
 D:\Vulkan_SDK\Bin\slangc.exe shadow_mesh.slang -target spirv -profile spirv_1_4 -emit-spirv-via-glsl -stage mesh -entry meshMain -o shadow_mesh.spv
+D:\Vulkan_SDK\Bin\slangc.exe point_shadow_cache.slang -target spirv -profile spirv_1_4 -emit-spirv-directly -o point_shadow_cache.spv
 pause
